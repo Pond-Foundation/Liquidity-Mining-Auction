@@ -149,7 +149,10 @@ contract SoftCloseAndEscapeTest is AuctionTest {
     function test_winnerReclaimsAfterGraceEvenWhilePaused() public {
         _settle(bob, 2 * ONE_T);
         auction.setPaused(true);
-        vm.warp(block.timestamp + 14 days);
+        // paused time is credited to the warp deadline, capped at 30 days: 14 + 30 = 44 days
+        vm.warp(block.timestamp + 44 days - 1);
+        vm.prank(bob); vm.expectRevert("grace period active"); auction.reclaimWinningBid(1);
+        vm.warp(block.timestamp + 1);
         vm.prank(alice); vm.expectRevert("only winner"); auction.reclaimWinningBid(1);
         uint256 before = pndc.balanceOf(bob);
         vm.prank(bob); auction.reclaimWinningBid(1);

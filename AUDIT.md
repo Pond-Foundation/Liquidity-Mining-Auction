@@ -18,10 +18,10 @@ Out of scope: the wPOND wrapper `0x4E81…25F8`, deBridgeGate `0x43dE…98aA` an
 bidder --deposit--> Auction (escrow)
                       | finalize: highest bid wins (earliest total breaks ties)
                       |-- losers: exitAuction --> bidder
-                      |-- within 14 d: sendToWarp --> WarpRouter.notifyWarp (pending[id])
+                      |-- before warpDeadline (14 d + paused time, ≤ 44 d): sendToWarp --> WarpRouter.notifyWarp (pending[id])
                       |      anyone: bridge / bridgeWithExecutionFee{fee} --> wrapper.warp --> deBridgeGate.send --> Solana receiver
                       |      30 d unbridged: router.reclaim --> recorded winner
-                      `-- after 14 d, if never sent: reclaimWinningBid --> winner
+                      `-- from warpDeadline, if never sent: reclaimWinningBid --> winner
 ```
 
 ## Threat model
@@ -43,7 +43,7 @@ bidder --deposit--> Auction (escrow)
 2. Every live position is ≥ 1T PNDC (`invariant_minBidFloor`).
 3. `expiresAt` never decreases and never exceeds `hardCloseAt` (`testFuzz_softCloseNeverExceedsCapOrShortens`).
 4. Exits are impossible in the last `EXIT_LOCK_WINDOW`, and an extension can never reopen them, because `EXIT_LOCK_WINDOW > SOFT_CLOSE_WINDOW` (`testFuzz_exitLockBoundary`).
-5. For a finalized round, at most one of `sendToWarp` or `reclaimWinningBid` succeeds. The choice depends only on time and never on pause state, and once the grace period ends the winner always has an exit (`testFuzz_sendAndReclaimMutuallyExclusive`).
+5. For a finalized round, at most one of `sendToWarp` or `reclaimWinningBid` succeeds, and `warpDeadline(id)` splits them. The deadline is `finalizedAt + 14 d` plus the time paused since finalize, capped at `MAX_WARP_PAUSE_CREDIT` = 30 d. A pause can no longer burn the warp window (`sendToWarp` is blocked while paused), and the owner can never delay the winner's escape past `finalizedAt + 44 d`, even with repeated pauses (`test_poc_longPauseNoLongerForcesReclaim`, `test_repeatedPausesShareOneCap`, `testFuzz_pauseScheduleKeepsBoundedEscape`, `testFuzz_sendAndReclaimMutuallyExclusive`, `WarpGraceInvariantTest`).
 6. Router: each `auctionId` is notified once and bridged or reclaimed once. A bridge executed before a rotation's activation time always uses the old receiver (`test_rotationTimelockAndEvents`). PNDC balance ≥ `totalPending`. Only the auction can notify, and only for PNDC already received. `bridge` leaves no PNDC, wPOND or ETH behind, and the caller pays exactly `quoteFee()`.
 7. 18→3 decimals: lots must be multiples of 1e15 (always true for whole-billion bids) or `notifyWarp` reverts. `wpondOut == pndcIn / 1e15` is checked after `warp`.
 8. Fees can only be funded for a round that was sent to warp and bridged (`router.bridged(id) != 0`). Both PNDC-return paths (`reclaimWinningBid` and `router.reclaim`) exist only before bridging, so no round ever has both a returned stake and funded fees (`test_depositFeeRequiresSentAndBridged`, `test_feeFundingFollowsRealRouterState`, `test_winnerReclaimsAfterGraceEvenWhilePaused`).
@@ -81,11 +81,11 @@ bidder --deposit--> Auction (escrow)
    - Only the multisig can raise the cap. A raise waits 7 days and emits `ExecutionFeeCapProposed`, so the hub can alert. Lowering (to 0 included) is immediate and drops any pending raise. The hard ceiling is 50 bps.
    - With the cap at 0, the worst case is that the receiver must claim, which is the expected flow anyway.
 5. **Fee token.** It must be a plain ERC-20 without fee-on-transfer (exact-transfer checks revert otherwise).
-6. **Auction owner multisig.** It can pause, which delays settlement and `sendToWarp`. Bidding time is given back on unpause, settlement reopens after a 30-day pause, and 14 days after settlement the winner can exit regardless.
+6. **Auction owner multisig.** It can pause, which delays settlement and `sendToWarp`. Bidding time and warp-window time are given back on unpause, and settlement reopens after a 30-day pause. The winner can exit 14 days after settlement plus paused time, and never later than 44 days after settlement.
 
 ## Residual risks and notes
 
-- A winner whose stake is never sent within 14 days gets the PNDC back. Such a round can never have been funded, because funding requires a bridged lot, so there are no fees to refund or forfeit.
+- A winner whose stake is never sent by `warpDeadline(id)` (14 days plus credited pause, at most 44) gets the PNDC back. Such a round can never have been funded, because funding requires a bridged lot, so there are no fees to refund or forfeit.
 - Soft close can stretch a round by up to 24 h, which delays the next round's start by the same amount.
 - If a round's PNDC is reclaimed from the router after 30 days, the auction still shows `sentToWarp = true`. Indexers should read `router.reclaimed(id)`. The auction never accepted fees for that round, since it was never bridged.
 - The pause clock extends the round by the paused time even if the round would have ended during the pause; a round that had already expired before the pause stays expired.
@@ -107,5 +107,5 @@ bidder --deposit--> Auction (escrow)
 - [ ] Verify both contracts' sources on Etherscan (same solc 0.8.26, optimizer 200).
 - [ ] Wrapper owner calls `0x4c68aafd(router, true)`, then confirm `solver(router) == true`.
 - [ ] Confirm `auction.owner() == router.owner() == multisig`, `auction.warpSink() == router`, `router.auction() == auction`, `router.gate()`, `router.wrapper()`, `router.pndc()`, `router.solanaReceiver()`, no pending receiver, and that the auction is paused.
-- [ ] Register addresses, creation blocks and the ABI in Pond/AVS; the hub calls `sendToWarp` and then `bridge{value: quoteFee()}` well inside 14 days.
+- [ ] Register addresses, creation blocks and the ABI in Pond/AVS; the hub calls `sendToWarp` and then `bridge{value: quoteFee()}` well before `warpDeadline(id)`.
 - [ ] Multisig calls `setPaused(false)` to launch.

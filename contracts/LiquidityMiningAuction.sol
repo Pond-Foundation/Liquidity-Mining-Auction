@@ -36,6 +36,10 @@ contract LiquidityMiningAuction {
     /// @notice finalize is blocked while paused (so the unpause clock credit always applies),
     /// unless the pause has lasted this long: then settlement reopens so escrow is never frozen.
     uint256 public constant PAUSE_SETTLEMENT_DELAY = 30 days;
+    /// @notice Paused time after finalize is added to a round's warp deadline (sendToWarp is
+    /// blocked while paused), but never more than this in total, so the winner's escape is
+    /// always open by finalizedAt + WARP_GRACE_PERIOD + MAX_WARP_PAUSE_CREDIT (44 days).
+    uint256 public constant MAX_WARP_PAUSE_CREDIT = 30 days;
     struct Terms {
         address warpDeposit;
         address protocolFeeRecipient;
@@ -80,6 +84,10 @@ contract LiquidityMiningAuction {
     /// @notice When the current pause began (0 while running). Unpausing adds the paused time
     /// to the live round so bidders never lose time to a pause.
     uint256 public pausedAt;
+    /// @notice Seconds spent paused in completed pauses since launch.
+    uint256 public totalPausedTime;
+    /// @dev pausedClock() when each round was finalized.
+    mapping(uint256 => uint256) private pausedClockAtFinalize;
     /// @notice PNDC owed to bidders evicted from a full round (pull-style; see withdrawRefund).
     /// Counted in totalEscrowed until withdrawn.
     mapping(address => uint256) public refunds;
@@ -256,10 +264,26 @@ contract LiquidityMiningAuction {
         }
         a.finalized = true;
         finalizedAt[expectedAuctionId] = block.timestamp;
+        pausedClockAtFinalize[expectedAuctionId] = pausedClock();
         emit AuctionFinalized(expectedAuctionId, a.winner, a.winningBid);
         _startNewAuction();
     }
-    /// @notice Permissionless; only inside WARP_GRACE_PERIOD after finalize. Mutually exclusive
+    /// @notice Total paused seconds since launch, including the current pause.
+    function pausedClock() public view returns (uint256) {
+        return totalPausedTime + (isPaused && pausedAt != 0 ? block.timestamp - pausedAt : 0);
+    }
+
+    /// @notice sendToWarp works before this time, reclaimWinningBid from it on. It is
+    /// finalizedAt + WARP_GRACE_PERIOD plus the time paused since finalize (capped at
+    /// MAX_WARP_PAUSE_CREDIT). While paused it moves forward with the clock until the cap.
+    function warpDeadline(uint256 id) public view returns (uint256) {
+        require(auctions[id].finalized, "not finalized");
+        uint256 credit = pausedClock() - pausedClockAtFinalize[id];
+        if (credit > MAX_WARP_PAUSE_CREDIT) credit = MAX_WARP_PAUSE_CREDIT;
+        return finalizedAt[id] + WARP_GRACE_PERIOD + credit;
+    }
+
+    /// @notice Permissionless; only before warpDeadline(id). Mutually exclusive
     /// with reclaimWinningBid: before the deadline only this can move the stake, after it only the winner.
     function sendToWarp(uint256 id) external notPaused nonReentrant {
         Auction storage a = auctions[id];
@@ -267,7 +291,7 @@ contract LiquidityMiningAuction {
         require(a.winner != address(0), "no winner");
         require(!a.sentToWarp, "already sent");
         require(!winnerReclaimed[id], "reclaimed");
-        require(block.timestamp < finalizedAt[id] + WARP_GRACE_PERIOD, "warp window closed");
+        require(block.timestamp < warpDeadline(id), "warp window closed");
         uint256 amount = positions[id][a.winner].amount;
         require(amount > 0, "nothing to send");
         positions[id][a.winner].amount = 0;
@@ -280,14 +304,14 @@ contract LiquidityMiningAuction {
         IWarpSink(recipient).notifyWarp(id, amount);
         emit SentToWarp(id, amount, recipient);
     }
-    /// @notice Escape hatch: if the winning stake was not sent to warp within WARP_GRACE_PERIOD,
+    /// @notice Escape hatch: if the winning stake was not sent to warp by warpDeadline(id),
     /// the winner takes it back. Works while paused. Fees can never have been funded for such a
     /// round (depositFee requires a bridged lot), so the winner keeps no fee rights.
     function reclaimWinningBid(uint256 id) external nonReentrant {
         Auction storage a = auctions[id];
         require(a.finalized && msg.sender == a.winner && a.winner != address(0), "only winner");
         require(!a.sentToWarp && !winnerReclaimed[id], "already settled");
-        require(block.timestamp >= finalizedAt[id] + WARP_GRACE_PERIOD, "grace period active");
+        require(block.timestamp >= warpDeadline(id), "grace period active");
         uint256 amount = positions[id][a.winner].amount;
         require(amount > 0, "nothing to reclaim");
         positions[id][a.winner].amount = 0;
@@ -384,6 +408,7 @@ contract LiquidityMiningAuction {
                 hardCloseAt[id] += lost;
                 emit AuctionExtended(id, a.expiresAt);
             }
+            totalPausedTime += block.timestamp - pausedAt;
             pausedAt = 0;
         }
         isPaused = paused;
