@@ -202,3 +202,58 @@ contract SoftCloseAndEscapeTest is AuctionTest {
 
     function _min(uint256 a, uint256 b) internal pure returns (uint256) { return a < b ? a : b; }
 }
+
+contract PauseClockAndFeeGuardTest is AuctionTest {
+    function test_unpauseGivesBackPausedTime() public {
+        uint256 end = auction.getAuction(1).expiresAt; uint256 cap = auction.hardCloseAt(1);
+        vm.warp(block.timestamp + 2 days);
+        auction.setPaused(true);
+        assertEq(auction.pausedAt(), block.timestamp);
+        vm.warp(block.timestamp + 3 days);
+        auction.setPaused(true); // repeated pause keeps the original start
+        vm.warp(block.timestamp + 1 days);
+        auction.setPaused(false);
+        assertEq(auction.getAuction(1).expiresAt, end + 4 days);
+        assertEq(auction.hardCloseAt(1), cap + 4 days);
+        assertEq(auction.pausedAt(), 0);
+        auction.setPaused(false); // no-op when already running
+        assertEq(auction.getAuction(1).expiresAt, end + 4 days);
+    }
+
+    function test_roundStartedDuringPauseOnlyGetsItsShare() public {
+        _deposit(alice, ONE_T);
+        auction.setPaused(true);
+        uint256 p0 = block.timestamp;
+        vm.warp(p0 + 8 days); // round 1 expired during the pause
+        auction.finalize(1); // settlement allowed while paused; round 2 starts now
+        uint256 end2 = auction.getAuction(2).expiresAt;
+        vm.warp(block.timestamp + 2 days);
+        auction.setPaused(false);
+        assertEq(auction.getAuction(2).expiresAt, end2 + 2 days);
+    }
+
+    function testFuzz_pauseNeverShortensOrReopensExpired(uint256 before, uint256 len) public {
+        before = bound(before, 0, 10 days); len = bound(len, 1, 10 days);
+        uint256 end = auction.getAuction(1).expiresAt;
+        vm.warp(block.timestamp + before);
+        auction.setPaused(true);
+        vm.warp(block.timestamp + len);
+        auction.setPaused(false);
+        uint256 newEnd = auction.getAuction(1).expiresAt;
+        assertEq(newEnd, end + len);
+        if (block.timestamp - len >= end) assertLe(newEnd, block.timestamp); // was already over at pause
+        else assertEq(newEnd - block.timestamp, end - (block.timestamp - len)); // remaining time preserved
+    }
+
+    function test_depositFeeBlockedAfterRouterReclaim() public {
+        _deposit(bob, 2 * ONE_T);
+        vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
+        auction.sendToWarp(1);
+        fee.mint(address(this), 2 ether); fee.approve(address(auction), 2 ether);
+        auction.depositFee(1, 1 ether);
+        MockWarpSink(warp).setReclaimed(1, true);
+        vm.expectRevert("reclaimed by router"); auction.depositFee(1, 1 ether);
+        auction.claimFor(1); // already funded fees stay claimable
+        assertEq(fee.balanceOf(bob), 1 ether);
+    }
+}

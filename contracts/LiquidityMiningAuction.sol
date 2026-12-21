@@ -9,6 +9,8 @@ interface IERC20 {
 
 /// @notice Contract that receives the winning PNDC of a round. Called right after the transfer.
 interface IWarpSink { function notifyWarp(uint256 auctionId, uint256 pndcAmount) external; }
+/// @notice The router reports lots it returned to the winner instead of bridging.
+interface IWarpReclaimStatus { function reclaimed(uint256 auctionId) external view returns (bool); }
 
 /// @notice Round-bound English auction. Winning PNDC goes to an immutable warp sink contract
 /// (WarpRouter); that transfer is not evidence of wrapper minting or cross-chain delivery.
@@ -70,6 +72,9 @@ contract LiquidityMiningAuction {
     mapping(uint256 => uint256) public hardCloseAt;
     mapping(uint256 => uint256) public finalizedAt;
     mapping(uint256 => bool) public winnerReclaimed;
+    /// @notice When the current pause began (0 while running). Unpausing adds the paused time
+    /// to the live round so bidders never lose time to a pause.
+    uint256 public pausedAt;
 
     event AuctionStarted(uint256 indexed auctionId, uint256 startAt, uint256 expiresAt);
     event TermsScheduled(address warpDeposit, address protocolFeeRecipient, uint16 winnerShareBps, bytes32 policyHash);
@@ -240,6 +245,7 @@ contract LiquidityMiningAuction {
         require(auctions[id].finalized, "not finalized");
         require(auctions[id].winner != address(0), "no winner");
         require(!winnerReclaimed[id], "reclaimed");
+        require(!IWarpReclaimStatus(warpSink).reclaimed(id), "reclaimed by router");
         Terms storage terms = auctionTerms[id];
         uint256 winnerAmount = (amount / 10_000) * terms.winnerShareBps
             + ((amount % 10_000) * terms.winnerShareBps) / 10_000;
@@ -305,6 +311,20 @@ contract LiquidityMiningAuction {
             first.expiresAt = block.timestamp + AUCTION_DURATION;
             hardCloseAt[1] = first.expiresAt + MAX_EXTENSION;
             emit AuctionStarted(1, first.startAt, first.expiresAt);
+        } else if (paused && !isPaused) {
+            pausedAt = block.timestamp;
+        } else if (!paused && isPaused && pausedAt != 0) {
+            uint256 id = currentAuctionId;
+            Auction storage a = auctions[id];
+            // Only the part of the pause that overlapped this round (it may have started mid-pause).
+            uint256 from = pausedAt > a.startAt ? pausedAt : a.startAt;
+            uint256 lost = block.timestamp > from ? block.timestamp - from : 0;
+            if (lost > 0 && !a.finalized) {
+                a.expiresAt += lost;
+                hardCloseAt[id] += lost;
+                emit AuctionExtended(id, a.expiresAt);
+            }
+            pausedAt = 0;
         }
         isPaused = paused;
         emit ContractPaused(paused);

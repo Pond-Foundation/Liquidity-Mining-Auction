@@ -8,7 +8,8 @@ import {MockPondWarp, MockDeBridgeGate} from "../contracts/mocks/MockBridge.sol"
 
 contract WarpRouterTest is Test {
     uint256 internal constant ONE_T = 1_000_000_000_000 ether;
-    bytes32 internal constant RECEIVER = 0x0034f8ee821a0386910574a3eb1c3b62ba1104436af6ab472749c72aa8b1cf51;
+    bytes32 internal constant RECEIVER = keccak256("dedicated-test-receiver");
+    bytes32 internal constant RECEIVER_2 = keccak256("rotated-test-receiver");
     MockERC20 internal pndc; MockERC20 internal fee;
     MockPondWarp internal wrapper; MockDeBridgeGate internal gate;
     WarpRouter internal router; LiquidityMiningAuction internal auction;
@@ -21,7 +22,7 @@ contract WarpRouterTest is Test {
         pndc = new MockERC20("Pond Coin", "PNDC"); fee = new MockERC20("Fee", "FEE");
         wrapper = new MockPondWarp(pndc); gate = new MockDeBridgeGate();
         address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
-        router = new WarpRouter(predicted, address(wrapper), address(gate), RECEIVER);
+        router = new WarpRouter(predicted, address(wrapper), address(gate), RECEIVER, multisig);
         auction = new LiquidityMiningAuction(address(pndc), address(fee),
             LiquidityMiningAuction.Terms(address(router), multisig, 10000, keccak256("p")), multisig);
         assertEq(address(auction), predicted);
@@ -146,13 +147,115 @@ contract WarpRouterTest is Test {
     }
 
     function test_constructorValidation() public {
-        vm.expectRevert("invalid config"); new WarpRouter(address(0), address(wrapper), address(gate), RECEIVER);
-        vm.expectRevert("invalid config"); new WarpRouter(address(1), address(wrapper), address(gate), bytes32(0));
-        vm.expectRevert("not a contract"); new WarpRouter(address(1), alice, address(gate), RECEIVER);
+        vm.expectRevert("invalid config"); new WarpRouter(address(0), address(wrapper), address(gate), RECEIVER, multisig);
+        vm.expectRevert("invalid config"); new WarpRouter(address(1), address(wrapper), address(gate), RECEIVER, address(0));
+        vm.expectRevert("invalid receiver"); new WarpRouter(address(1), address(wrapper), address(gate), bytes32(0), multisig);
+        bytes32 shared1 = router.SHARED_WALLET_1(); bytes32 shared2 = router.SHARED_WALLET_2();
+        assertEq(shared1, 0x0034f8ee821a0386910574a3eb1c3b62ba1104436af6ab472749c72aa8b1cf51);
+        assertEq(shared2, 0x8dd65b05855bc9d43f4d0d6dd8f29c106d09b306774737c85dca74d9220fc3a8);
+        vm.expectRevert("shared wallet receiver"); new WarpRouter(address(1), address(wrapper), address(gate), shared1, multisig);
+        vm.expectRevert("shared wallet receiver"); new WarpRouter(address(1), address(wrapper), address(gate), shared2, multisig);
+        vm.expectRevert("not a contract"); new WarpRouter(address(1), alice, address(gate), RECEIVER, multisig);
         LiquidityMiningAuction.Terms memory t = LiquidityMiningAuction.Terms(alice, multisig, 1, keccak256("p"));
         vm.expectRevert("warp sink not a contract"); new LiquidityMiningAuction(address(pndc), address(fee), t, multisig);
         t.warpDeposit = address(router);
         vm.expectRevert("zero owner"); new LiquidityMiningAuction(address(pndc), address(fee), t, address(0));
+    }
+
+    event MockSent(bytes32 submissionId, address token, uint256 amount, uint256 chainIdTo, bytes receiver, bytes autoParams);
+    event ReceiverProposed(bytes32 indexed proposed, uint256 activatesAt);
+    event ReceiverRotated(bytes32 indexed previous, bytes32 indexed current);
+
+    /* ------------------------------------------------ execution fee */
+
+    function test_executionFeeEncodesAutoParams() public {
+        uint256 id = _win(alice, 2 * ONE_T); auction.sendToWarp(id);
+        uint256 lot = 2 * ONE_T / 1e15;
+        uint256 maxFee = router.maxExecutionFee(id);
+        assertEq(maxFee, lot * 50 / 10_000);
+        bytes memory expected = abi.encode(WarpRouter.SubmissionAutoParamsTo(maxFee, 0, abi.encodePacked(RECEIVER), ""));
+        assertEq(router.autoParamsFor(maxFee, RECEIVER), expected);
+        vm.expectEmit(false, false, false, false, address(gate));
+        emit MockSent(bytes32(0), address(wrapper), lot, 7565164, abi.encodePacked(RECEIVER), expected);
+        vm.recordLogs();
+        router.bridgeWithExecutionFee{value: 0.001 ether}(id, maxFee);
+        assertEq(wrapper.balanceOf(address(gate)), lot);
+    }
+
+    function test_executionFeeCapAndZero() public {
+        uint256 id = _win(alice, ONE_T); auction.sendToWarp(id);
+        uint256 maxFee = router.maxExecutionFee(id);
+        vm.expectRevert("execution fee too high"); router.bridgeWithExecutionFee{value: 0.001 ether}(id, maxFee + 1);
+        vm.expectRevert("zero execution fee"); router.bridgeWithExecutionFee{value: 0.001 ether}(id, 0);
+        assertEq(router.autoParamsFor(0, RECEIVER).length, 0);
+        assertEq(router.maxExecutionFee(id + 1), 0);
+    }
+
+    function testFuzz_executionFeeWithinCap(uint256 fee_) public {
+        uint256 id = _win(alice, 3 * ONE_T); auction.sendToWarp(id);
+        uint256 maxFee = router.maxExecutionFee(id);
+        fee_ = bound(fee_, 1, maxFee);
+        router.bridgeWithExecutionFee{value: 0.001 ether}(id, fee_);
+        assertTrue(router.bridged(id) != bytes32(0));
+    }
+
+    /* ------------------------------------------------ receiver rotation */
+
+    function test_rotationTimelockAndEvents() public {
+        uint256 id = _win(alice, ONE_T); auction.sendToWarp(id);
+        uint256 id2 = auction.currentAuctionId();
+        pndc.mint(bob, ONE_T);
+        vm.startPrank(bob); pndc.approve(address(auction), ONE_T); auction.deposit(id2, ONE_T, block.timestamp + 300); vm.stopPrank();
+        vm.prank(alice); vm.expectRevert("not owner"); router.proposeReceiver(RECEIVER_2);
+        bytes32 shared1 = router.SHARED_WALLET_1();
+        vm.startPrank(multisig);
+        vm.expectRevert("invalid receiver"); router.proposeReceiver(bytes32(0));
+        vm.expectRevert("shared wallet receiver"); router.proposeReceiver(shared1);
+        vm.expectRevert("same receiver"); router.proposeReceiver(RECEIVER);
+        vm.expectEmit(true, false, false, true, address(router));
+        emit ReceiverProposed(RECEIVER_2, block.timestamp + 7 days);
+        router.proposeReceiver(RECEIVER_2);
+        vm.stopPrank();
+        assertEq(router.solanaReceiver(), RECEIVER);
+
+        // a bridge before activation still pays the old receiver
+        vm.warp(block.timestamp + 7 days - 1);
+        vm.expectRevert("not due"); router.activateReceiver();
+        vm.expectEmit(true, false, true, true, address(router));
+        emit Bridged(id, ONE_T, ONE_T / 1e15, bytes32(0), RECEIVER);
+        router.bridge{value: 0.001 ether}(id);
+        assertEq(router.solanaReceiver(), RECEIVER);
+
+        vm.warp(router.pendingReceiverActivatesAt());
+        assertEq(router.solanaReceiver(), RECEIVER_2);
+        vm.warp(auction.getAuction(id2).expiresAt); auction.finalize(id2); auction.sendToWarp(id2);
+        vm.expectEmit(true, true, false, false, address(router));
+        emit ReceiverRotated(RECEIVER, RECEIVER_2);
+        vm.expectEmit(true, false, true, true, address(router));
+        emit Bridged(id2, ONE_T, ONE_T / 1e15, bytes32(0), RECEIVER_2);
+        router.bridge{value: 0.001 ether}(id2);
+        assertEq(router.pendingReceiver(), bytes32(0));
+    }
+
+    function test_rotationCancelAndReplace() public {
+        vm.startPrank(multisig);
+        router.proposeReceiver(RECEIVER_2);
+        vm.warp(block.timestamp + 6 days);
+        router.proposeReceiver(keccak256("third")); // replaces and restarts the timelock
+        assertEq(router.pendingReceiverActivatesAt(), block.timestamp + 7 days);
+        router.cancelReceiverProposal();
+        vm.expectRevert("no proposal"); router.cancelReceiverProposal();
+        vm.stopPrank();
+        vm.warp(block.timestamp + 30 days);
+        assertEq(router.solanaReceiver(), RECEIVER);
+    }
+
+    function test_cannotCancelAfterActivation() public {
+        vm.prank(multisig); router.proposeReceiver(RECEIVER_2);
+        vm.warp(block.timestamp + 7 days);
+        router.activateReceiver();
+        assertEq(router.solanaReceiver(), RECEIVER_2);
+        vm.prank(multisig); vm.expectRevert("no proposal"); router.cancelReceiverProposal();
     }
 
     function testFuzz_bridgeConservesValue(uint256 billions, uint256 overpay) public {

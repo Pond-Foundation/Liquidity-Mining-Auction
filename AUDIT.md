@@ -7,7 +7,7 @@ Internal review notes, not an independent audit. An external review is still a r
 | File | Role |
 | --- | --- |
 | `contracts/LiquidityMiningAuction.sol` | 7-day English auction for PNDC with soft close, exit lock, fee vaults and the grace-period escape |
-| `contracts/WarpRouter.sol` | Ownerless custody: PNDC → wPOND (wrapper `warp`) → deBridgeGate `send` to a pinned Solana receiver |
+| `contracts/WarpRouter.sol` | Custody: PNDC → wPOND (wrapper `warp`) → deBridgeGate `send` to the Solana receiver; only receiver rotation (7-day timelock) is privileged |
 | `script/DeployEnglishV2.s.sol` | Deploys the router and then the auction, with a multisig owner from construction |
 
 Out of scope: the wPOND wrapper `0x4E81…25F8`, deBridgeGate `0x43dE…98aA` and its Solana program, the AVS hub, and the Solana-side PoolVault. Mocks in `contracts/mocks/` are for tests only.
@@ -19,7 +19,7 @@ bidder --deposit--> Auction (escrow)
                       | finalize: highest bid wins (earliest total breaks ties)
                       |-- losers: exitAuction --> bidder
                       |-- within 14 d: sendToWarp --> WarpRouter.notifyWarp (pending[id])
-                      |      anyone: bridge{fee} --> wrapper.warp --> deBridgeGate.send --> Solana receiver
+                      |      anyone: bridge / bridgeWithExecutionFee{fee} --> wrapper.warp --> deBridgeGate.send --> Solana receiver
                       |      30 d unbridged: router.reclaim --> recorded winner
                       `-- after 14 d, if never sent: reclaimWinningBid --> winner
 ```
@@ -30,9 +30,9 @@ bidder --deposit--> Auction (escrow)
 | --- | --- | --- |
 | Bidder | Bid, top up, exit until the last hour | Exit in the last hour, pull a winning stake, re-enter |
 | Sniper | Bid in the final minutes | End a round with a last-second bid: every late bid buys rivals 15 more minutes, up to a 24 h cap |
-| Anyone | `finalize`, `sendToWarp`, `bridge`, router `reclaim`, `claimFor` | Pick a recipient: every path pays a fixed address (winner, router, pinned receiver) |
-| Auction owner (multisig) | Pause bids and `sendToWarp`, schedule future share/recipient/policy, recover true surplus | Change the warp sink, touch escrow or fee liabilities, change open-round terms, block refunds, settlement, claims or the escape |
-| Router | — | It has no owner and no admin functions; every parameter is immutable |
+| Anyone | `finalize`, `sendToWarp`, `bridge`, `bridgeWithExecutionFee`, `activateReceiver`, router `reclaim`, `claimFor` | Pick a recipient: every path pays a fixed address (winner, router, current receiver). The one discretionary input is the execution fee, capped at 0.5 % of the lot |
+| Auction owner (multisig) | Pause bids and `sendToWarp` (paused time is given back to the round), schedule future share/recipient/policy, recover true surplus | Change the warp sink, touch escrow or fee liabilities, change open-round terms, block refunds, settlement, claims or the escape |
+| Router owner (same multisig) | Propose a new Solana receiver (applies only to bridges after a 7-day timelock, events emitted) and cancel a proposal before it is due | Touch PNDC/wPOND, change the auction, gate, wrapper or fee rules, rotate instantly, rotate to zero or a shared wallet, redirect a lot that is already bridged |
 | Wrapper owner EOA `0xc687…d78E` | Grant or revoke solver, so it can block bridging | Take PNDC held by the router (revoking solver leads to the 30-day `reclaim`) |
 | deBridge | Delay or censor claims; change fees within its own governance | — (trusted for delivery, see below) |
 
@@ -43,8 +43,10 @@ bidder --deposit--> Auction (escrow)
 3. `expiresAt` never decreases and never exceeds `hardCloseAt` (`testFuzz_softCloseNeverExceedsCapOrShortens`).
 4. Exits are impossible in the last `EXIT_LOCK_WINDOW`, and an extension can never reopen them, because `EXIT_LOCK_WINDOW > SOFT_CLOSE_WINDOW` (`testFuzz_exitLockBoundary`).
 5. For a finalized round, at most one of `sendToWarp` or `reclaimWinningBid` succeeds. The choice depends only on time and never on pause state, and once the grace period ends the winner always has an exit (`testFuzz_sendAndReclaimMutuallyExclusive`).
-6. Router: each `auctionId` is notified once and bridged or reclaimed once. PNDC balance ≥ `totalPending`. Only the auction can notify, and only for PNDC already received. `bridge` leaves no PNDC, wPOND or ETH behind, and the caller pays exactly `quoteFee()`.
+6. Router: each `auctionId` is notified once and bridged or reclaimed once. A bridge executed before a rotation's activation time always uses the old receiver (`test_rotationTimelockAndEvents`). PNDC balance ≥ `totalPending`. Only the auction can notify, and only for PNDC already received. `bridge` leaves no PNDC, wPOND or ETH behind, and the caller pays exactly `quoteFee()`.
 7. 18→3 decimals: lots must be multiples of 1e15 (always true for whole-billion bids) or `notifyWarp` reverts. `wpondOut == pndcIn / 1e15` is checked after `warp`.
+8. Fee funding is blocked once the winner reclaimed in the auction or the router reclaimed the lot (`test_depositFeeBlockedAfterRouterReclaim`); already-funded fees stay claimable.
+9. Pausing never costs bidders time: after unpause the live round keeps exactly the remaining time it had at pause (`testFuzz_pauseNeverShortensOrReopensExpired`).
 
 ## Wrapper behaviour, verified on a mainnet fork (2026-12-20)
 
@@ -56,7 +58,10 @@ bidder --deposit--> Auction (escrow)
 ## deBridgeGate parameters (v4.2.1, read on-chain)
 
 - `send(address token, uint256 amount, uint256 chainIdTo, bytes receiver, bytes permitEnvelope, bool useAssetFee, uint32 referralCode, bytes autoParams) payable returns (bytes32 submissionId)`
-- The router calls `send(wPOND, wpondOut, 7565164, abi.encodePacked(solanaReceiver), "", false, 0, "")` with `value = quoteFee()`.
+- The router calls `send(wPOND, wpondOut, 7565164, abi.encodePacked(receiver), "", false, 0, autoParams)` with `value = quoteFee()`.
+- `autoParams` is empty for `bridge(id)`. For `bridgeWithExecutionFee(id, fee)` it is `abi.encode(SubmissionAutoParamsTo{executionFee: fee, flags: 0, fallbackAddress: abi.encodePacked(receiver) /* 32 bytes */, data: ""})`, the struct encoding the gate decodes (leading 0x20 tuple offset).
+- Evidence for that encoding: real Ethereum→Solana ERC-20 sends in the last ~60k blocks use exactly this shape: flags 0 or 1, `fallbackAddress` = the 32-byte receiver, empty data. Those sends were delivered (deBridge API `isExecuted: true` with a Solana claim tx). The fork test asserts the live gate accepts ours and emits it verbatim in `Sent.autoParams`. The gate takes the execution fee out of the amount after the 10 bps transfer fee (1T lot at max fee: `Sent.amount` = 994e12, `transferFee` = 1e12).
+- Receiver: in those sends, every receiver checked on Solana RPC was a system-owned wallet account, not a token account. So `solanaReceiver` must be a wallet pubkey.
 - `quoteFee()` = `getChainToConfig(7565164).fixedNativeFee`, or `globalFixedNativeFee` (currently 0.001 ETH; the Solana chain fee is 0) if that is zero, minus the `feeDiscount(router)` bps. Solana `isSupported = true`.
 - Transfer fee: `globalTransferFeeBps = 10`, deducted from the wPOND amount, so the Solana credit is 99.9 % of `wpondOut`. The `Bridged.wpondOut` field is the amount sent, before this fee.
 - The gate already holds about 27.8T wPOND (`getDebridge(keccak(1, wPOND)).balance` matches). wPOND is native on Ethereum and deBridge-minted on Solana (`3JgF…qUoq`).
@@ -64,26 +69,33 @@ bidder --deposit--> Auction (escrow)
 ## Trust assumptions
 
 1. **Wrapper owner EOA.** A single key can revoke solver and halt bridging, change wrapper behaviour if upgradeable (no proxy was detected), or misuse `0x204ab13f`. Mitigation: the 30-day router `reclaim` to the winner. PNDC never sits with that key.
-2. **deBridge.** Validators must sign the submission and someone must claim it on Solana. The router uses empty `autoParams`, so no execution fee is paid to claimers. **Not verified:** whether deBridge infrastructure claims plain Solana-bound transfers automatically, whether the receiver must be the wallet pubkey or a token account, and who pays rent for the ATA. The docs we could reach describe EVM claims as permissionless ("anyone who is willing to pay the gas") or triggered by `executionFee`, but nothing Solana-specific. Do not launch until one small real transfer confirms the Solana claim path and the receiver encoding.
-3. **Receiver correctness.** `solanaReceiver` is immutable. A wrong pubkey means permanently misdirected funds, so verify it from two independent sources before deploying.
-4. **Fee token.** It must be a plain ERC-20 without fee-on-transfer (exact-transfer checks revert otherwise).
-5. **Auction owner multisig.** It can pause, which delays `sendToWarp`. After 14 days the winner can exit regardless.
+2. **deBridge.** Validators must sign the submission and someone must claim it on Solana.
+   - Observed on mainnet: for three recent sends with executionFee 0, the Solana `Claim` tx was signed and paid by the receiver wallet itself (it was not automatic).
+   - `bridgeWithExecutionFee` pays claimers in wPOND, out of the lot, to claim automatically. deBridge describes claimers as executing when the fee covers their cost. **Not observed:** a Solana-bound send with executionFee > 0 being auto-claimed (none in the scanned window), and the fee level claimers need for a fresh wPOND ATA.
+   - Fallback: the receiver wallet can always claim manually, and the execution fee then goes to it.
+3. **Receiver key (trust change).** The receiver is a Solana hot key. It is no longer immutable: the multisig can rotate it, but only through `proposeReceiver`, which applies 7 days later, emits `ReceiverProposed`, and can be cancelled before it is due. Bridges executed before activation use the old receiver. Zero and the shared bot wallets `1orFC…WWL` and `AYg4d…opT` are rejected by the constructor, `proposeReceiver` and the deploy script. Risk accepted: a compromised multisig can redirect *future* bridges after 7 days of public notice. The hub must alert on `ReceiverProposed`, and the auction owner can pause `sendToWarp` meanwhile.
+4. **Execution-fee leakage.** `bridgeWithExecutionFee` is permissionless. A front-runner can choose the max fee (0.5 %) and claim on Solana itself, capturing at most 0.5 % of a lot. The hub should bridge promptly with the fee it wants.
+5. **Fee token.** It must be a plain ERC-20 without fee-on-transfer (exact-transfer checks revert otherwise).
+6. **Auction owner multisig.** It can pause, which delays `sendToWarp`; bidding time is given back on unpause. After 14 days the winner can exit regardless.
 
 ## Residual risks and notes
 
 - A winner whose stake is never sent within 14 days gets the PNDC back and keeps any fees already funded; new funding is blocked. Off-chain fee funding should wait until `sentToWarp`.
 - Soft close can stretch a round by up to 24 h, which delays the next round's start by the same amount.
-- If a round's PNDC is reclaimed from the router after 30 days, the auction still shows `sentToWarp = true`. Indexers should read `router.reclaimed(id)`.
+- If a round's PNDC is reclaimed from the router after 30 days, the auction still shows `sentToWarp = true`. Indexers should read `router.reclaimed(id)`; the auction itself refuses further `depositFee` for that round.
+- The pause clock extends the round by the paused time even if the round would have ended during the pause; a round that had already expired before the pause stays expired.
+- The router owner is immutable (no ownership transfer). If the multisig is lost, the current receiver keeps working but can never be rotated.
 - `finalize` iterates over at most 256 participants (well under 5M gas, tested).
 
 ## Release checklist
 
 - [ ] Independent audit of both contracts; resolve all findings.
-- [ ] Confirm `WARP_SOLANA_RECEIVER` (bytes32 of the Gigaswap pubkey) from two sources.
-- [ ] Do one small manual deBridgeGate send of wPOND to Solana and confirm the claim mechanics, receiver encoding and ATA. Update the hub if a claim step is needed.
+- [ ] Create a **dedicated** Solana receiver wallet (not the shared `1orFC…` or `AYg4d…` bot wallets) and confirm its bytes32 from two sources.
+- [ ] Do one small real wPOND send with `bridgeWithExecutionFee`-shaped autoParams and confirm a claimer picks it up, plus the fee level needed; otherwise plan for the receiver to claim.
+- [ ] Hub: alert on `ReceiverProposed` / `ReceiverRotated`, call `bridgeWithExecutionFee` promptly.
 - [ ] Deploy the multisig first. Run `DeployEnglishV2` as a simulation, then broadcast with a hardware wallet or keystore. Record the receipts.
 - [ ] Verify both contracts' sources on Etherscan (same solc 0.8.26, optimizer 200).
 - [ ] Wrapper owner calls `0x4c68aafd(router, true)`, then confirm `solver(router) == true`.
-- [ ] Confirm `auction.owner() == multisig`, `auction.warpSink() == router`, `router.auction() == auction`, `router.solanaReceiver()`, and that the auction is paused.
+- [ ] Confirm `auction.owner() == router.owner() == multisig`, `auction.warpSink() == router`, `router.auction() == auction`, `router.gate()`, `router.wrapper()`, `router.pndc()`, `router.solanaReceiver()`, no pending receiver, and that the auction is paused.
 - [ ] Register addresses, creation blocks and the ABI in Pond/AVS; the hub calls `sendToWarp` and then `bridge{value: quoteFee()}` well inside 14 days.
 - [ ] Multisig calls `setPaused(false)` to launch.

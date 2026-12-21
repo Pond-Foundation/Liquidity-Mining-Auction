@@ -14,7 +14,7 @@ contract IntegrationTest is AuctionTest {
         assertEq(fresh.getAuction(1).expiresAt, block.timestamp + 7 days);
         uint256 expiry = fresh.getAuction(1).expiresAt;
         fresh.setPaused(true); vm.warp(block.timestamp + 1 days); fresh.setPaused(false);
-        assertEq(fresh.getAuction(1).expiresAt, expiry);
+        assertEq(fresh.getAuction(1).expiresAt, expiry + 1 days); // paused time is given back
     }
     function test_sameTokenProtectsEscrowAndFeeLiabilityTogether() public {
         LiquidityMiningAuction same = new LiquidityMiningAuction(address(pndc), address(pndc), _terms(warp), address(this));

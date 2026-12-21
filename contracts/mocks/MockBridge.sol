@@ -31,6 +31,7 @@ interface ITokenLike { function transferFrom(address, address, uint256) external
 
 /// Minimal deBridgeGate: fixed native fee, refunds overpayment, locks the token.
 contract MockDeBridgeGate {
+    struct AutoParams { uint256 executionFee; uint256 flags; bytes fallbackAddress; bytes data; }
     uint256 public globalFixedNativeFee = 0.001 ether;
     uint256 public chainFixedFee;
     bool public supported = true;
@@ -55,6 +56,10 @@ contract MockDeBridgeGate {
         require(ITokenLike(token).transferFrom(msg.sender, address(this), amount), "pull");
         if (reenter) { reenter = false; (bool ok, bytes memory ret) = reenterTarget.call(reenterData); if (!ok) assembly { revert(add(ret, 32), mload(ret)) } }
         submissionId = keccak256(abi.encodePacked(token, amount, chainIdTo, receiver, ++nonce));
+        if (autoParams.length > 0) {
+            AutoParams memory ap = abi.decode(autoParams, (AutoParams));
+            require(ap.executionFee <= amount, "ProposedFeeTooHigh");
+        }
         if (msg.value > fee) payable(msg.sender).transfer(msg.value - fee);
         emit MockSent(submissionId, token, amount, chainIdTo, receiver, autoParams);
     }

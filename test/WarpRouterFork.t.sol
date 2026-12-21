@@ -15,18 +15,22 @@ contract WarpRouterForkTest is Test {
     address constant WPOND = 0x4E810aD33733BEF360B12eB59C98c1D5D3A225F8;
     address constant WRAPPER_OWNER = 0xc687f96D50f70E20bd2C038901BF13a6c5E6d78E;
     address constant GATE = 0x43dE2d77BF8027e25dBD179B491e8d64f38398aA;
-    bytes32 constant RECEIVER = 0x0034f8ee821a0386910574a3eb1c3b62ba1104436af6ab472749c72aa8b1cf51;
+    /// Generated test pubkey; never a shared wallet.
+    bytes32 constant RECEIVER = keccak256("lma-fork-test-dedicated-receiver");
     bytes32 constant SENT_TOPIC = keccak256("Sent(bytes32,bytes32,uint256,bytes,uint256,uint256,uint32,(uint256,uint256,uint256,bool,bool),bytes,address)");
     uint256 constant LOT = 1_000_000_000_000 ether; // one bounded 1T PNDC lot
 
-    function test_fork_finalizeSendBridge() public {
+    function test_fork_finalizeSendBridge() public { _run(false); }
+    function test_fork_bridgeWithExecutionFee() public { _run(true); }
+
+    function _run(bool withFee) internal {
         if (block.chainid != 1 || GATE.code.length == 0) { vm.skip(true); return; }
         address multisig = makeAddr("multisig");
         address bidder = makeAddr("bidder");
         MockERC20 feeToken = new MockERC20("Fee", "FEE");
 
         address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
-        WarpRouter router = new WarpRouter(predicted, WPOND, GATE, RECEIVER);
+        WarpRouter router = new WarpRouter(predicted, WPOND, GATE, RECEIVER, multisig);
         LiquidityMiningAuction auction = new LiquidityMiningAuction(PNDC, address(feeToken),
             LiquidityMiningAuction.Terms(address(router), multisig, 10000, keccak256("fork")), multisig);
         assertEq(address(auction), predicted);
@@ -53,8 +57,14 @@ contract WarpRouterForkTest is Test {
         uint256 gateBefore = IERC20View(WPOND).balanceOf(GATE);
         address caller = makeAddr("keeper"); vm.deal(caller, 1 ether);
         vm.recordLogs();
+        uint256 execFee = withFee ? router.maxExecutionFee(1) : 0;
+        bytes memory expectedAuto = withFee
+            ? abi.encode(WarpRouter.SubmissionAutoParamsTo(execFee, 0, abi.encodePacked(RECEIVER), ""))
+            : bytes("");
         vm.prank(caller);
-        bytes32 sid = router.bridge{value: fee + 0.01 ether}(1);
+        bytes32 sid = withFee
+            ? router.bridgeWithExecutionFee{value: fee + 0.01 ether}(1, execFee)
+            : router.bridge{value: fee + 0.01 ether}(1);
         assertEq(caller.balance, 1 ether - fee, "excess refunded");
 
         uint256 wpondOut = LOT / 1e15;
@@ -64,15 +74,14 @@ contract WarpRouterForkTest is Test {
         assertEq(router.bridged(1), sid);
         assertTrue(sid != bytes32(0));
 
-        Vm.Log[] memory logs = vm.getRecordedLogs();
+        _checkLogs(vm.getRecordedLogs(), router, sid, wpondOut, expectedAuto);
+    }
+
+    function _checkLogs(Vm.Log[] memory logs, WarpRouter router, bytes32 sid, uint256 wpondOut, bytes memory expectedAuto) internal {
         bool sawSent; bool sawBridged;
         for (uint256 i; i < logs.length; ++i) {
             if (logs[i].emitter == GATE && logs[i].topics[0] == SENT_TOPIC) {
-                (bytes32 submissionId,, bytes memory receiver,,,,,) = abi.decode(logs[i].data,
-                    (bytes32, uint256, bytes, uint256, uint32, FeeParams, bytes, address));
-                assertEq(submissionId, sid);
-                assertEq(keccak256(receiver), keccak256(abi.encodePacked(RECEIVER)));
-                assertEq(uint256(logs[i].topics[2]), 7565164);
+                _checkSent(logs[i], address(router), sid, wpondOut, expectedAuto);
                 sawSent = true;
             }
             if (logs[i].emitter == address(router) && logs[i].topics[0] == IWarpRouter.Bridged.selector) {
@@ -83,6 +92,22 @@ contract WarpRouterForkTest is Test {
             }
         }
         assertTrue(sawSent && sawBridged);
+    }
+
+    function _checkSent(Vm.Log memory l, address router, bytes32 sid, uint256 wpondOut, bytes memory expectedAuto) internal {
+        (bytes32 submissionId, uint256 sentAmount, bytes memory receiver,,, FeeParams memory fp, bytes memory autoParams, address nativeSender) =
+            abi.decode(l.data, (bytes32, uint256, bytes, uint256, uint32, FeeParams, bytes, address));
+        assertEq(submissionId, sid);
+        assertEq(uint256(l.topics[2]), 7565164);
+        assertEq(keccak256(receiver), keccak256(abi.encodePacked(RECEIVER)));
+        assertEq(keccak256(autoParams), keccak256(expectedAuto), "autoParams on Sent");
+        assertEq(nativeSender, router);
+        assertEq(fp.receivedAmount, wpondOut);
+        assertEq(fp.transferFee, wpondOut * 10 / 10_000, "10 bps transfer fee");
+        assertFalse(fp.useAssetFee);
+        emit log_named_uint("Sent.amount", sentAmount);
+        emit log_named_uint("Sent.fixFee", fp.fixFee);
+        emit log_named_uint("Sent.transferFee", fp.transferFee);
     }
 
     struct FeeParams { uint256 receivedAmount; uint256 fixFee; uint256 transferFee; bool useAssetFee; bool isNativeToken; }
