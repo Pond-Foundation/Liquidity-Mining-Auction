@@ -19,6 +19,12 @@ interface IWarpRouterV2 is IWarpRouter {
     event ReceiverRotated(bytes32 indexed previous, bytes32 indexed current);
     function bridgeWithExecutionFee(uint256 auctionId, uint256 executionFeeWpond) external payable returns (bytes32 submissionId);
     function maxExecutionFee(uint256 auctionId) external view returns (uint256 wpondAmount);
+    event ExecutionFeeCapProposed(uint256 bps, uint256 activatesAt);
+    event ExecutionFeeCapProposalCancelled(uint256 bps);
+    event ExecutionFeeCapSet(uint256 previousBps, uint256 newBps);
+    function executionFeeCapBps() external view returns (uint256);
+    function setExecutionFeeCap(uint256 bps) external;
+    function cancelExecutionFeeCapProposal() external;
     function reclaimed(uint256 auctionId) external view returns (bool);
     function proposeReceiver(bytes32 newReceiver) external;
     function cancelReceiverProposal() external;
@@ -64,8 +70,9 @@ interface IAuctionWinner {
 /// @title WarpRouter
 /// @notice Custody between the auction and deBridge. Receives exactly the winning PNDC of a
 /// round from the auction, then anyone can bridge it: PNDC -> wPOND (wrapper) ->
-/// deBridgeGate.send to the Solana receiver. Bridging and reclaiming are permissionless. The only
-/// privileged action is the owner multisig rotating the receiver behind a 7-day public timelock.
+/// deBridgeGate.send to the Solana receiver. Bridging and reclaiming are permissionless. The owner
+/// multisig can only rotate the receiver and raise the claimer-fee cap (both behind a 7-day
+/// public timelock), or lower that cap immediately.
 contract WarpRouter is IWarpRouterV2 {
     uint256 public constant SOLANA_CHAIN_ID = 7565164;
     /// @notice PNDC (18 dec) per smallest wPOND unit (3 dec).
@@ -75,7 +82,7 @@ contract WarpRouter is IWarpRouterV2 {
     uint256 public constant RECLAIM_DELAY = 30 days;
     /// @notice A receiver rotation can only take effect this long after it is proposed.
     uint256 public constant RECEIVER_TIMELOCK = 7 days;
-    /// @notice Cap on the deBridge claimer reward, in bps of the wPOND lot (0.5 %).
+    /// @notice Hard ceiling for the owner-set claimer reward cap, in bps of the wPOND lot (0.5 %).
     uint256 public constant MAX_EXECUTION_FEE_BPS = 50;
     /// @notice Shared bot wallets that must never receive auction liquidity.
     bytes32 public constant SHARED_WALLET_1 = 0x0034f8ee821a0386910574a3eb1c3b62ba1104436af6ab472749c72aa8b1cf51; // 1orFCnFf...WWL
@@ -91,6 +98,11 @@ contract WarpRouter is IWarpRouterV2 {
     bytes32 private receiver;
     bytes32 public pendingReceiver;
     uint256 public pendingReceiverActivatesAt;
+    /// @dev Active claimer-reward cap. Starts at 0: bridgeWithExecutionFee is disabled until the
+    /// owner raises it (7-day timelock). Lowering is immediate.
+    uint256 private feeCapBps;
+    uint256 public pendingExecutionFeeCapBps;
+    uint256 public pendingExecutionFeeCapActivatesAt;
 
     mapping(uint256 => uint256) public pending;
     mapping(uint256 => bytes32) public bridged;
@@ -189,9 +201,52 @@ contract WarpRouter is IWarpRouterV2 {
         nativeFee = fixedFee - (fixedFee * discountFixBps) / 10_000;
     }
 
-    /// @notice Largest claimer reward (wPOND raw units) accepted for a pending lot.
+    /// @notice Active cap in bps (a raise counts once its timelock has passed).
+    function executionFeeCapBps() public view returns (uint256) {
+        if (pendingExecutionFeeCapActivatesAt != 0 && block.timestamp >= pendingExecutionFeeCapActivatesAt) {
+            return pendingExecutionFeeCapBps;
+        }
+        return feeCapBps;
+    }
+
+    /// @notice Owner sets the claimer-reward cap. Lowering (or equal) applies now and drops any
+    /// pending raise; raising applies after RECEIVER_TIMELOCK (7 days). Never above 50 bps.
+    function setExecutionFeeCap(uint256 bps) external onlyOwner {
+        require(bps <= MAX_EXECUTION_FEE_BPS, "above hard ceiling");
+        _activateFeeCapIfDue();
+        uint256 current = feeCapBps;
+        if (bps <= current) {
+            if (pendingExecutionFeeCapActivatesAt != 0) emit ExecutionFeeCapProposalCancelled(pendingExecutionFeeCapBps);
+            pendingExecutionFeeCapBps = 0;
+            pendingExecutionFeeCapActivatesAt = 0;
+            feeCapBps = bps;
+            emit ExecutionFeeCapSet(current, bps);
+        } else {
+            pendingExecutionFeeCapBps = bps;
+            pendingExecutionFeeCapActivatesAt = block.timestamp + RECEIVER_TIMELOCK;
+            emit ExecutionFeeCapProposed(bps, pendingExecutionFeeCapActivatesAt);
+        }
+    }
+
+    function cancelExecutionFeeCapProposal() external onlyOwner {
+        _activateFeeCapIfDue(); // a raise past its timelock is already live
+        require(pendingExecutionFeeCapActivatesAt != 0, "no proposal");
+        emit ExecutionFeeCapProposalCancelled(pendingExecutionFeeCapBps);
+        pendingExecutionFeeCapBps = 0;
+        pendingExecutionFeeCapActivatesAt = 0;
+    }
+
+    function _activateFeeCapIfDue() internal {
+        if (pendingExecutionFeeCapActivatesAt == 0 || block.timestamp < pendingExecutionFeeCapActivatesAt) return;
+        emit ExecutionFeeCapSet(feeCapBps, pendingExecutionFeeCapBps);
+        feeCapBps = pendingExecutionFeeCapBps;
+        pendingExecutionFeeCapBps = 0;
+        pendingExecutionFeeCapActivatesAt = 0;
+    }
+
+    /// @notice Largest claimer reward (wPOND raw units) accepted for a pending lot right now.
     function maxExecutionFee(uint256 auctionId) public view returns (uint256) {
-        return (pending[auctionId] / SCALE) * MAX_EXECUTION_FEE_BPS / 10_000;
+        return (pending[auctionId] / SCALE) * executionFeeCapBps() / 10_000;
     }
 
     /// @notice Permissionless. Pay at least quoteFee(); the excess is refunded to the caller.
@@ -206,6 +261,8 @@ contract WarpRouter is IWarpRouterV2 {
         external payable nonReentrant returns (bytes32 submissionId)
     {
         require(executionFeeWpond > 0, "zero execution fee");
+        _activateFeeCapIfDue();
+        require(feeCapBps > 0, "execution fee disabled");
         require(executionFeeWpond <= maxExecutionFee(auctionId), "execution fee too high");
         return _bridge(auctionId, executionFeeWpond);
     }

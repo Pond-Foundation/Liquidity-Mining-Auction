@@ -168,7 +168,62 @@ contract WarpRouterTest is Test {
 
     /* ------------------------------------------------ execution fee */
 
+    /// Proposes a raise at round start; _win's 7-day warp to expiry passes the timelock.
+    function _enableFeeCap(uint256 bps) internal {
+        vm.prank(multisig); router.setExecutionFeeCap(bps);
+    }
+
+    function test_executionFeeDisabledByDefault() public {
+        assertEq(router.executionFeeCapBps(), 0);
+        uint256 id = _win(alice, ONE_T); auction.sendToWarp(id);
+        assertEq(router.maxExecutionFee(id), 0);
+        vm.expectRevert("execution fee disabled"); router.bridgeWithExecutionFee{value: 0.001 ether}(id, 1);
+        router.bridge{value: 0.001 ether}(id); // self-claim path still works
+    }
+
+    event ExecutionFeeCapProposed(uint256 bps, uint256 activatesAt);
+    event ExecutionFeeCapSet(uint256 previousBps, uint256 newBps);
+
+    function test_feeCapRaiseIsTimelockedLowerIsImmediate() public {
+        vm.prank(alice); vm.expectRevert("not owner"); router.setExecutionFeeCap(10);
+        vm.startPrank(multisig);
+        vm.expectRevert("above hard ceiling"); router.setExecutionFeeCap(51);
+        vm.expectEmit(false, false, false, true, address(router));
+        emit ExecutionFeeCapProposed(50, block.timestamp + 7 days);
+        router.setExecutionFeeCap(50);
+        vm.stopPrank();
+        vm.warp(block.timestamp + 7 days - 1);
+        assertEq(router.executionFeeCapBps(), 0);
+        vm.warp(block.timestamp + 1);
+        assertEq(router.executionFeeCapBps(), 50);
+        vm.startPrank(multisig);
+        vm.expectEmit(false, false, false, true, address(router));
+        emit ExecutionFeeCapSet(50, 20); // persisted raise then immediate cut
+        router.setExecutionFeeCap(20);
+        assertEq(router.executionFeeCapBps(), 20);
+        router.setExecutionFeeCap(40); // raise again: pending, old cap stays
+        assertEq(router.executionFeeCapBps(), 20);
+        router.setExecutionFeeCap(0); // lowering also drops the pending raise
+        assertEq(router.pendingExecutionFeeCapActivatesAt(), 0);
+        vm.warp(block.timestamp + 30 days);
+        assertEq(router.executionFeeCapBps(), 0);
+        router.setExecutionFeeCap(30);
+        router.cancelExecutionFeeCapProposal();
+        vm.expectRevert("no proposal"); router.cancelExecutionFeeCapProposal();
+        vm.stopPrank();
+        vm.warp(block.timestamp + 30 days);
+        assertEq(router.executionFeeCapBps(), 0);
+    }
+
+    function test_cannotCancelFeeCapAfterActivation() public {
+        _enableFeeCap(10);
+        vm.warp(block.timestamp + 7 days);
+        vm.prank(multisig); vm.expectRevert("no proposal"); router.cancelExecutionFeeCapProposal();
+        assertEq(router.executionFeeCapBps(), 10);
+    }
+
     function test_executionFeeEncodesAutoParams() public {
+        _enableFeeCap(50);
         uint256 id = _win(alice, 2 * ONE_T); auction.sendToWarp(id);
         uint256 lot = 2 * ONE_T / 1e15;
         uint256 maxFee = router.maxExecutionFee(id);
@@ -183,6 +238,7 @@ contract WarpRouterTest is Test {
     }
 
     function test_executionFeeCapAndZero() public {
+        _enableFeeCap(50);
         uint256 id = _win(alice, ONE_T); auction.sendToWarp(id);
         uint256 maxFee = router.maxExecutionFee(id);
         vm.expectRevert("execution fee too high"); router.bridgeWithExecutionFee{value: 0.001 ether}(id, maxFee + 1);
@@ -191,9 +247,12 @@ contract WarpRouterTest is Test {
         assertEq(router.maxExecutionFee(id + 1), 0);
     }
 
-    function testFuzz_executionFeeWithinCap(uint256 fee_) public {
+    function testFuzz_executionFeeWithinCap(uint256 fee_, uint256 capBps) public {
+        capBps = bound(capBps, 1, 50);
+        _enableFeeCap(capBps);
         uint256 id = _win(alice, 3 * ONE_T); auction.sendToWarp(id);
         uint256 maxFee = router.maxExecutionFee(id);
+        assertEq(maxFee, (3 * ONE_T / 1e15) * capBps / 10_000);
         fee_ = bound(fee_, 1, maxFee);
         router.bridgeWithExecutionFee{value: 0.001 ether}(id, fee_);
         assertTrue(router.bridged(id) != bytes32(0));

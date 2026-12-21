@@ -41,6 +41,11 @@ contract WarpRouterForkTest is Test {
         assertTrue(ok);
         assertTrue(IWrapperAdmin(WPOND).solver(address(router)));
 
+        if (withFee) {
+            // Owner (multisig) raises the claimer-fee cap to the 50 bps ceiling; live after 7 days.
+            vm.prank(multisig); router.setExecutionFeeCap(50);
+            assertEq(router.executionFeeCapBps(), 0);
+        }
         vm.prank(multisig); auction.setPaused(false);
         deal(PNDC, bidder, LOT);
         vm.startPrank(bidder);
@@ -57,6 +62,7 @@ contract WarpRouterForkTest is Test {
         uint256 gateBefore = IERC20View(WPOND).balanceOf(GATE);
         address caller = makeAddr("keeper"); vm.deal(caller, 1 ether);
         vm.recordLogs();
+        if (withFee) assertEq(router.executionFeeCapBps(), 50); // timelock passed during the round
         uint256 execFee = withFee ? router.maxExecutionFee(1) : 0;
         bytes memory expectedAuto = withFee
             ? abi.encode(WarpRouter.SubmissionAutoParamsTo(execFee, 0, abi.encodePacked(RECEIVER), ""))

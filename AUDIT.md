@@ -7,7 +7,7 @@ Internal review notes, not an independent audit. An external review is still a r
 | File | Role |
 | --- | --- |
 | `contracts/LiquidityMiningAuction.sol` | 7-day English auction for PNDC with soft close, exit lock, fee vaults and the grace-period escape |
-| `contracts/WarpRouter.sol` | Custody: PNDC → wPOND (wrapper `warp`) → deBridgeGate `send` to the Solana receiver; only receiver rotation (7-day timelock) is privileged |
+| `contracts/WarpRouter.sol` | Custody: PNDC → wPOND (wrapper `warp`) → deBridgeGate `send` to the Solana receiver. Only receiver rotation and the claimer-fee cap are privileged, and both raises are behind a 7-day timelock |
 | `script/DeployEnglishV2.s.sol` | Deploys the router and then the auction, with a multisig owner from construction |
 
 Out of scope: the wPOND wrapper `0x4E81…25F8`, deBridgeGate `0x43dE…98aA` and its Solana program, the AVS hub, and the Solana-side PoolVault. Mocks in `contracts/mocks/` are for tests only.
@@ -30,9 +30,9 @@ bidder --deposit--> Auction (escrow)
 | --- | --- | --- |
 | Bidder | Bid, top up, exit until the last hour | Exit in the last hour, pull a winning stake, re-enter |
 | Sniper | Bid in the final minutes | End a round with a last-second bid: every late bid buys rivals 15 more minutes, up to a 24 h cap |
-| Anyone | `finalize`, `sendToWarp`, `bridge`, `bridgeWithExecutionFee`, `activateReceiver`, router `reclaim`, `claimFor` | Pick a recipient: every path pays a fixed address (winner, router, current receiver). The one discretionary input is the execution fee, capped at 0.5 % of the lot |
+| Anyone | `finalize`, `sendToWarp`, `bridge`, `bridgeWithExecutionFee`, `activateReceiver`, router `reclaim`, `claimFor` | Pick a recipient: every path pays a fixed address (winner, router, current receiver). The one discretionary input is the execution fee. It is disabled (cap 0) unless the owner enabled it, and never exceeds the active cap (≤ 0.5 %) |
 | Auction owner (multisig) | Pause bids and `sendToWarp` (paused time is given back to the round), schedule future share/recipient/policy, recover true surplus | Change the warp sink, touch escrow or fee liabilities, change open-round terms, block refunds, settlement, claims or the escape |
-| Router owner (same multisig) | Propose a new Solana receiver (applies only to bridges after a 7-day timelock, events emitted) and cancel a proposal before it is due | Touch PNDC/wPOND, change the auction, gate, wrapper or fee rules, rotate instantly, rotate to zero or a shared wallet, redirect a lot that is already bridged |
+| Router owner (same multisig) | Propose a new Solana receiver (applies only to bridges after a 7-day timelock, events emitted) and cancel a proposal before it is due. Raise `executionFeeCapBps` (7-day timelock, `ExecutionFeeCapProposed`), lower it immediately, or cancel a pending raise | Touch PNDC/wPOND, change the auction, gate, wrapper or deBridge fees, rotate instantly, rotate to zero or a shared wallet, redirect a lot that is already bridged, raise the fee cap instantly or above 50 bps |
 | Wrapper owner EOA `0xc687…d78E` | Grant or revoke solver, so it can block bridging | Take PNDC held by the router (revoking solver leads to the 30-day `reclaim`) |
 | deBridge | Delay or censor claims; change fees within its own governance | — (trusted for delivery, see below) |
 
@@ -74,7 +74,10 @@ bidder --deposit--> Auction (escrow)
    - `bridgeWithExecutionFee` pays claimers in wPOND, out of the lot, to claim automatically. deBridge describes claimers as executing when the fee covers their cost. **Not observed:** a Solana-bound send with executionFee > 0 being auto-claimed (none in the scanned window), and the fee level claimers need for a fresh wPOND ATA.
    - Fallback: the receiver wallet can always claim manually, and the execution fee then goes to it.
 3. **Receiver key (trust change).** The receiver is a Solana hot key. It is no longer immutable: the multisig can rotate it, but only through `proposeReceiver`, which applies 7 days later, emits `ReceiverProposed`, and can be cancelled before it is due. Bridges executed before activation use the old receiver. Zero and the shared bot wallets `1orFC…WWL` and `AYg4d…opT` are rejected by the constructor, `proposeReceiver` and the deploy script. Risk accepted: a compromised multisig can redirect *future* bridges after 7 days of public notice. The hub must alert on `ReceiverProposed`, and the auction owner can pause `sendToWarp` meanwhile.
-4. **Execution-fee leakage.** `bridgeWithExecutionFee` is permissionless. A front-runner can choose the max fee (0.5 %) and claim on Solana itself, capturing at most 0.5 % of a lot. The hub should bridge promptly with the fee it wants.
+4. **Execution-fee leakage, closed by default.** `bridgeWithExecutionFee` is permissionless, so with a non-zero cap a front-runner could choose the max fee and claim on Solana itself, taking up to that cap.
+   - `executionFeeCapBps` starts at 0, so the fee path is unusable at deploy and the primary path is `bridge(id)` plus a self-claim with the receiver key the hub holds.
+   - Only the multisig can raise the cap. A raise waits 7 days and emits `ExecutionFeeCapProposed`, so the hub can alert. Lowering (to 0 included) is immediate and drops any pending raise. The hard ceiling is 50 bps.
+   - With the cap at 0, the worst case is that the receiver must claim, which is the expected flow anyway.
 5. **Fee token.** It must be a plain ERC-20 without fee-on-transfer (exact-transfer checks revert otherwise).
 6. **Auction owner multisig.** It can pause, which delays `sendToWarp`; bidding time is given back on unpause. After 14 days the winner can exit regardless.
 
@@ -91,8 +94,8 @@ bidder --deposit--> Auction (escrow)
 
 - [ ] Independent audit of both contracts; resolve all findings.
 - [ ] Create a **dedicated** Solana receiver wallet (not the shared `1orFC…` or `AYg4d…` bot wallets) and confirm its bytes32 from two sources.
-- [ ] Do one small real wPOND send with `bridgeWithExecutionFee`-shaped autoParams and confirm a claimer picks it up, plus the fee level needed; otherwise plan for the receiver to claim.
-- [ ] Hub: alert on `ReceiverProposed` / `ReceiverRotated`, call `bridgeWithExecutionFee` promptly.
+- [ ] Do one small real wPOND send with `bridge(id)` and self-claim it on Solana with the receiver key (fee 0, matching the observed mainnet pattern). Optional: test whether claimers pick up an execution-fee send before ever raising the cap.
+- [ ] Hub: alert on `ReceiverProposed` / `ReceiverRotated` / `ExecutionFeeCapProposed`. Bridge with `bridge(id)` and self-claim on Solana with the receiver key. Confirm `executionFeeCapBps() == 0` after deploy, and only raise it if self-claim proves unworkable.
 - [ ] Deploy the multisig first. Run `DeployEnglishV2` as a simulation, then broadcast with a hardware wallet or keystore. Record the receipts.
 - [ ] Verify both contracts' sources on Etherscan (same solc 0.8.26, optimizer 200).
 - [ ] Wrapper owner calls `0x4c68aafd(router, true)`, then confirm `solver(router) == true`.

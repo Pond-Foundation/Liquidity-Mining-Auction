@@ -48,6 +48,7 @@ contract DeployEnglishV2 is Script {
         require(deployed.owner() == multisig && deployed.owner() != deployer, "owner not multisig");
         require(deployed.isPaused() && !deployed.hasLaunched(), "unsafe deployment");
         require(router.solanaReceiver() == receiver && router.owner() == multisig, "router config mismatch");
+        require(router.executionFeeCapBps() == 0 && router.pendingReceiver() == bytes32(0), "router must start with fee path off");
         require(address(router.gate()) == DEBRIDGE_GATE && address(router.wrapper()) == WPOND_WRAPPER && address(router.pndc()) == PNDC, "router immutables");
         console.log("WarpRouter", address(router));
         console.log("LiquidityMiningAuction", address(deployed));
