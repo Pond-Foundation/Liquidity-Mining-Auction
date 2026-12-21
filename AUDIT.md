@@ -29,6 +29,7 @@ bidder --deposit--> Auction (escrow)
 | Actor | Can | Cannot |
 | --- | --- | --- |
 | Bidder | Bid, top up, exit until the last hour | Exit in the last hour, pull a winning stake, re-enter |
+| Slot squatter | Fill all 256 slots with refundable 1T minimum bids | Lock real bidders out. When the round is full, a newcomer whose bid beats the smallest active bid takes its slot, and the evicted bid is credited to a pull refund (`withdrawRefund`). Squatting therefore costs real escrow and is undone by any higher bid |
 | Sniper | Bid in the final minutes | End a round with a last-second bid: every late bid buys rivals 15 more minutes, up to a 24 h cap |
 | Anyone | `finalize`, `sendToWarp`, `bridge`, `bridgeWithExecutionFee`, `activateReceiver`, router `reclaim`, `claimFor` | Pick a recipient: every path pays a fixed address (winner, router, current receiver). The one discretionary input is the execution fee. It is disabled (cap 0) unless the owner enabled it, and never exceeds the active cap (≤ 0.5 %) |
 | Auction owner (multisig) | Pause bids, `finalize` and `sendToWarp` (the paused time is given back to the round), schedule future share/recipient/policy, recover true surplus | Change the warp sink, touch escrow or fee liabilities, change open-round terms, block refunds, claims or the escape, or block settlement for more than 30 days |
@@ -47,6 +48,7 @@ bidder --deposit--> Auction (escrow)
 7. 18→3 decimals: lots must be multiples of 1e15 (always true for whole-billion bids) or `notifyWarp` reverts. `wpondOut == pndcIn / 1e15` is checked after `warp`.
 8. Fees can only be funded for a round that was sent to warp and bridged (`router.bridged(id) != 0`). Both PNDC-return paths (`reclaimWinningBid` and `router.reclaim`) exist only before bridging, so no round ever has both a returned stake and funded fees (`test_depositFeeRequiresSentAndBridged`, `test_feeFundingFollowsRealRouterState`, `test_winnerReclaimsAfterGraceEvenWhilePaused`).
 9. Pausing never costs bidders time. `finalize` is blocked while paused, exits are judged by the time left at the pause, and after unpause the live round keeps exactly that remaining time (`test_poc_finalizeBlockedDuringPauseThenEndMoves`, `testFuzz_pauseNeverShortensOrReopensExpired`, `test_pausedExitUsesFrozenClock`). The only exception is a pause of 30+ days, after which settlement reopens (`test_longPauseReopensSettlementAndCreditsOnlyOverlap`).
+10. Slots and refunds: the live round never exceeds `MAX_PARTICIPANTS`. A full round only admits a newcomer who strictly beats the smallest active bid. On a tie, the latest of the smallest bids is evicted, which is the one that loses ties at settlement, so the leader is never evicted. Escrowed positions plus `refunds` always equal `totalEscrowed` and the PNDC balance (`EvictionInvariantTest`, `testFuzz_evictionConservesEscrow`, `test_poc_slotSquattingCannotLockOutRealBidders`).
 
 ## Wrapper behaviour, verified on a mainnet fork (2026-12-20)
 
@@ -90,7 +92,9 @@ bidder --deposit--> Auction (escrow)
 - After a 30-day pause, anyone may finalize mid-pause. That round gets no clock credit, and the next round starts mid-pause and is credited only for its own share of the pause.
 - Fee funding depends on the router's `bridged(id)`, which is set only after deBridgeGate accepted the send. It does not prove Solana delivery, so the hub should still confirm the Solana credit before funding.
 - The router owner is immutable (no ownership transfer). If the multisig is lost, the current receiver keeps working but can never be rotated.
-- `finalize` iterates over at most 256 participants (well under 5M gas, tested).
+- `finalize` iterates over at most 256 participants (well under 5M gas, tested). A new bid into a full round does one bounded pass over the same 256 entries to find the smallest bid: about 2.15M gas measured, asserted below 2.5M. Top-ups and bids into a non-full round do not scan.
+- Eviction is not an exit. The evicted bidder (always the smallest) gets a pull refund at any time, even during the exit lock or a pause. Exit-lock and soft-close rules for active bids are unchanged: a late eviction bid extends the round like any other late bid, and the newcomer is exit-locked like everyone else.
+- Evicted bidders may re-enter with a higher bid. A bidder can be both an active bidder and owed a refund; the two balances are separate.
 
 ## Release checklist
 

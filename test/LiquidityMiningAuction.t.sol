@@ -24,7 +24,7 @@ contract AuctionTest is Test {
     event AuctionFinalized(uint256 indexed auctionId, address indexed winner, uint256 winningBid);
     event SentToWarp(uint256 indexed auctionId, uint256 amount, address warpDeposit);
 
-    function setUp() public {
+    function setUp() public virtual {
         pndc = new MockERC20("Pond Coin", "PNDC");
         fee = new MockERC20("Fee Reward", "FEE");
         auction = new LiquidityMiningAuction(address(pndc), address(fee), _terms(warp), address(this));

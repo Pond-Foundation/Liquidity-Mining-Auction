@@ -8,6 +8,7 @@ The contract deploys paused and is owned by a multisig from construction. The ow
 
 | Constant | Value | Rule |
 | --- | --- | --- |
+| `MAX_PARTICIPANTS` | 256 | When full, a new bid must beat the smallest active bid; that bid is evicted to a pull refund (ties evict the latest) |
 | `SOFT_CLOSE_WINDOW` | 15 minutes | A bid with less than 15 min left moves the end to `now + 15 min` |
 | `MAX_EXTENSION` | 24 hours | The end never passes `hardCloseAt = scheduled end + 24 h` |
 | `EXIT_LOCK_WINDOW` | 1 hour | No exits in the last hour (always longer than the soft-close window, so an extension never reopens exits) |
@@ -22,6 +23,7 @@ The contract deploys paused and is owned by a multisig from construction. The ow
 | --- | --- |
 | `deposit(id, amount, deadline)` | Bidder; binds the intended round and expiry |
 | `exit()` / `exitAuction(id)` | Bidder refund before expiry or after losing settlement |
+| `withdrawRefund()` | Pull the PNDC of bids evicted from a full round (any time, also while paused) |
 | `finalize(expectedId)` | Permissionless settlement of a launched expired round |
 | `sendToWarp(id)` | Permissionless, within the grace period: exact PNDC transfer to the router + `notifyWarp` |
 | `reclaimWinningBid(id)` | Winner only, after the grace period, if never sent; the round can never be funded with fees |
@@ -54,16 +56,16 @@ PNDC has 18 decimals and wPOND has 3. Auction lots are whole billions of PNDC, s
 
 `script/DeployEnglishV2.s.sol` deploys the router (with the auction's precomputed address), then the auction with the router as `warpSink` and `AUCTION_OWNER_MULTISIG` as owner. Required env: `AUCTION_OWNER_MULTISIG` (must have code), `AUCTION_FEE_TOKEN`, `AUCTION_WINNER_SHARE_BPS`, `AUCTION_PROTOCOL_FEE_RECIPIENT`, `AUCTION_POLICY_HASH`, `WARP_SOLANA_RECEIVER` (bytes32 of a **dedicated** Solana wallet pubkey, not a token account). The script and the router constructor reject zero and the shared bot wallets `1orFCnFf…WWL` and `AYg4dKoZ…opT`. The multisig also owns the router.
 
-### Anvil mainnet-fork dry run (2026-12-20, fork block 26676217, local anvil on wonder-mbp only)
+### Anvil mainnet-fork dry run (2026-12-20, fork block 26676432, local anvil on wonder-mbp only)
 
 `forge script script/DeployEnglishV2.s.sol --rpc-url http://127.0.0.1:8547 --broadcast --unlocked --sender 0xf39F…2266`, with a placeholder Safe-code contract `0x…5aFE01` as owner, USDC as fee token and a generated receiver `keccak256("lma-dry-run-dedicated-receiver")`. The same run checked that the shared wallets, zero and a missing `WARP_SOLANA_RECEIVER` all revert:
 
 | Item | Result |
 | --- | --- |
 | WarpRouter | `0x10d1B4FCb9e1998D965ab00e363D9C4606effC36`, 2,008,231 gas |
-| LiquidityMiningAuction | `0xCCE721cFEf504BDa58c3d126E9F4e2F50d2098Dc`, 3,523,251 gas |
+| LiquidityMiningAuction | `0xCCE721cFEf504BDa58c3d126E9F4e2F50d2098Dc`, 3,716,350 gas |
 | Post-checks | both owners = multisig, `executionFeeCapBps()` = 0, `warpSink` = router, `router.auction()` = auction, `gate()`/`wrapper()`/`pndc()` match, paused, VERSION 3, `quoteFee()` = 0.001 ETH |
-| Fork test gas | deposit 253,573 · finalize 283,075 · depositFee 146,382 · sendToWarp 219,002 · bridge 306,246 · bridgeWithExecutionFee 348,687 (includes the one-time cap activation) |
+| Fork test gas | deposit 253,573 · finalize 283,075 · depositFee 146,382 · full-round eviction deposit 2,150,721 · sendToWarp 219,002 · bridge 306,246 · bridgeWithExecutionFee 348,687 (includes the one-time cap activation) |
 
 Addresses depend on the deployer nonce; the real deployment will differ.
 

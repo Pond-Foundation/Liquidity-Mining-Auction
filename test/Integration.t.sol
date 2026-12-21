@@ -149,7 +149,7 @@ contract IntegrationTest is AuctionTest {
             pndc.mint(bidder, ONE_T);
             vm.startPrank(bidder); pndc.approve(address(auction), ONE_T); auction.deposit(1, ONE_T, block.timestamp + 300); vm.stopPrank();
         }
-        vm.prank(alice); vm.expectRevert("participant limit"); auction.deposit(1, ONE_T, block.timestamp + 300);
+        vm.prank(alice); vm.expectRevert("bid below smallest"); auction.deposit(1, ONE_T, block.timestamp + 300);
         vm.warp(auction.getAuction(1).expiresAt);
         uint256 beforeGas = gasleft(); auction.finalize(1);
         assertLt(beforeGas - gasleft(), 5_000_000);

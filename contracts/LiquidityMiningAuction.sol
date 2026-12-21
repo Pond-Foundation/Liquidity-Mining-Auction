@@ -19,6 +19,8 @@ contract LiquidityMiningAuction {
     uint256 public constant AUCTION_DURATION = 7 days;
     uint256 public constant MIN_BID = 1_000_000_000_000 ether;
     uint256 public constant ONE_BILLION = 1_000_000_000 ether;
+    /// @notice Active bidders per round. When full, a new bidder must outbid the smallest active
+    /// bid, which is evicted to a pull refund (so slots cannot be squatted with minimum bids).
     uint256 public constant MAX_PARTICIPANTS = 256;
     uint256 public constant OWNERSHIP_DELAY = 2 days;
     /// @notice A bid placed this close to the end pushes the end to `now + SOFT_CLOSE_WINDOW`.
@@ -78,6 +80,9 @@ contract LiquidityMiningAuction {
     /// @notice When the current pause began (0 while running). Unpausing adds the paused time
     /// to the live round so bidders never lose time to a pause.
     uint256 public pausedAt;
+    /// @notice PNDC owed to bidders evicted from a full round (pull-style; see withdrawRefund).
+    /// Counted in totalEscrowed until withdrawn.
+    mapping(address => uint256) public refunds;
 
     event AuctionStarted(uint256 indexed auctionId, uint256 startAt, uint256 expiresAt);
     event TermsScheduled(address warpDeposit, address protocolFeeRecipient, uint16 winnerShareBps, bytes32 policyHash);
@@ -95,6 +100,8 @@ contract LiquidityMiningAuction {
     event SurplusRecovered(address indexed token, address indexed recipient, uint256 amount);
     event AuctionExtended(uint256 indexed auctionId, uint256 newExpiresAt);
     event WinningBidReclaimed(uint256 indexed auctionId, address indexed winner, uint256 amount);
+    event BidEvicted(uint256 indexed auctionId, address indexed bidder, uint256 amount, address indexed by);
+    event RefundWithdrawn(address indexed bidder, uint256 amount);
 
     modifier onlyOwner() { require(msg.sender == owner, "not owner"); _; }
     modifier nonReentrant() { require(entered == 0, "reentrant"); entered = 1; _; entered = 0; }
@@ -136,7 +143,7 @@ contract LiquidityMiningAuction {
         Position storage p = positions[auctionId][msg.sender];
         require(p.amount + amount >= MIN_BID, "below 1T minimum");
         if (!p.active) {
-            require(participants[auctionId].length < MAX_PARTICIPANTS, "participant limit");
+            if (participants[auctionId].length >= _maxParticipants()) _evictSmallest(auctionId, amount);
             p.index = participants[auctionId].length;
             p.active = true;
             participants[auctionId].push(msg.sender);
@@ -148,6 +155,55 @@ contract LiquidityMiningAuction {
         _receiveExact(auctionToken, amount);
         emit Deposited(auctionId, msg.sender, amount, p.amount);
     }
+    /// @dev Cap on active bidders per round; virtual only so tests can use a small cap.
+    function _maxParticipants() internal pure virtual returns (uint256) { return MAX_PARTICIPANTS; }
+
+    /// @dev Full round: the newcomer's bid must beat the smallest active bid, which is evicted
+    /// and credited to `refunds`. Ties on the smallest amount evict the latest bidder (the one
+    /// that loses ties at settlement). Bounded: one pass over at most MAX_PARTICIPANTS entries.
+    function _evictSmallest(uint256 id, uint256 incoming) internal {
+        address[] storage arr = participants[id];
+        address loser;
+        uint256 low = type(uint256).max;
+        uint256 lowSeq;
+        for (uint256 i; i < arr.length; ++i) {
+            Position storage q = positions[id][arr[i]];
+            if (q.amount < low || (q.amount == low && q.sequence > lowSeq)) {
+                loser = arr[i]; low = q.amount; lowSeq = q.sequence;
+            }
+        }
+        require(incoming > low, "bid below smallest");
+        _removeParticipant(id, loser);
+        refunds[loser] += low;
+        emit BidEvicted(id, loser, low, msg.sender);
+    }
+
+    /// @dev Zeroes and swap-pops a participant. The caller accounts for the amount.
+    function _removeParticipant(uint256 id, address who) internal returns (uint256 amount) {
+        Position storage p = positions[id][who];
+        amount = p.amount;
+        p.amount = 0;
+        p.active = false;
+        address[] storage arr = participants[id];
+        uint256 last = arr.length - 1;
+        if (p.index != last) {
+            address moved = arr[last];
+            arr[p.index] = moved;
+            positions[id][moved].index = p.index;
+        }
+        arr.pop();
+    }
+
+    /// @notice Pull the PNDC of bids evicted from full rounds. Works while paused.
+    function withdrawRefund() external nonReentrant {
+        uint256 amount = refunds[msg.sender];
+        require(amount > 0, "nothing to withdraw");
+        refunds[msg.sender] = 0;
+        totalEscrowed -= amount;
+        require(auctionToken.transfer(msg.sender, amount), "refund failed");
+        emit RefundWithdrawn(msg.sender, amount);
+    }
+
     /// @dev Any bid inside the soft-close window extends the end, capped at hardCloseAt.
     function _softClose(uint256 id) internal {
         Auction storage a = auctions[id];
@@ -176,18 +232,8 @@ contract LiquidityMiningAuction {
             require(block.timestamp < a.expiresAt, "await settlement");
             require(a.expiresAt - block.timestamp > EXIT_LOCK_WINDOW, "exit locked");
         }
-        uint256 amount = p.amount;
-        p.amount = 0;
-        p.active = false;
+        uint256 amount = _removeParticipant(id, msg.sender);
         totalEscrowed -= amount;
-        address[] storage arr = participants[id];
-        uint256 last = arr.length - 1;
-        if (p.index != last) {
-            address moved = arr[last];
-            arr[p.index] = moved;
-            positions[id][moved].index = p.index;
-        }
-        arr.pop();
         require(auctionToken.transfer(msg.sender, amount), "refund failed");
         emit Exited(id, msg.sender, amount);
     }
