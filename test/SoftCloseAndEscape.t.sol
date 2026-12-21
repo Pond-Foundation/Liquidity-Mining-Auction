@@ -160,7 +160,8 @@ contract SoftCloseAndEscapeTest is AuctionTest {
         auction.setPaused(false);
         vm.expectRevert("reclaimed"); auction.sendToWarp(1);
         fee.mint(address(this), 1 ether); fee.approve(address(auction), 1 ether);
-        vm.expectRevert("reclaimed"); auction.depositFee(1, 1 ether);
+        vm.expectRevert("not sent to warp"); auction.depositFee(1, 1 ether); // winner keeps no fee rights
+        assertEq(auction.getFeeVault(1).funded, 0);
     }
 
     function test_sendToWarpClosesAtGraceDeadline() public {
@@ -220,16 +221,60 @@ contract PauseClockAndFeeGuardTest is AuctionTest {
         assertEq(auction.getAuction(1).expiresAt, end + 4 days);
     }
 
-    function test_roundStartedDuringPauseOnlyGetsItsShare() public {
+    /// PoC regression (round-3 grade): a pause running past expiresAt must not let anyone
+    /// settle mid-pause and skip the unpause clock credit.
+    function test_poc_finalizeBlockedDuringPauseThenEndMoves() public {
+        _deposit(alice, ONE_T);
+        uint256 end = auction.getAuction(1).expiresAt;
+        vm.warp(end - 2 hours);
+        auction.setPaused(true);
+        vm.warp(end + 1 days);
+        vm.expectRevert("paused"); auction.finalize(1);
+        assertFalse(auction.getAuction(1).finalized);
+        vm.warp(end + 3 days);
+        auction.setPaused(false);
+        uint256 newEnd = auction.getAuction(1).expiresAt;
+        assertEq(newEnd, end + 3 days + 2 hours); // the paused time is credited
+        assertEq(newEnd - block.timestamp, 2 hours); // exactly the 2 h that were left at pause
+        vm.expectRevert("not ended"); auction.finalize(1);
+        _deposit(bob, 2 * ONE_T); // bidding resumes in the credited time
+        vm.warp(newEnd); auction.finalize(1);
+        assertEq(auction.getAuction(1).winner, bob);
+    }
+
+    /// A pause that never ends cannot freeze escrow: after PAUSE_SETTLEMENT_DELAY settlement
+    /// reopens. The next round starts mid-pause and only gets credit for its own share.
+    function test_longPauseReopensSettlementAndCreditsOnlyOverlap() public {
         _deposit(alice, ONE_T);
         auction.setPaused(true);
         uint256 p0 = block.timestamp;
-        vm.warp(p0 + 8 days); // round 1 expired during the pause
-        auction.finalize(1); // settlement allowed while paused; round 2 starts now
+        vm.warp(p0 + 30 days - 1);
+        vm.expectRevert("paused"); auction.finalize(1);
+        vm.warp(p0 + 30 days);
+        auction.finalize(1);
         uint256 end2 = auction.getAuction(2).expiresAt;
         vm.warp(block.timestamp + 2 days);
         auction.setPaused(false);
         assertEq(auction.getAuction(2).expiresAt, end2 + 2 days);
+    }
+
+    function test_pausedExitUsesFrozenClock() public {
+        _deposit(alice, ONE_T); _deposit(bob, ONE_T);
+        uint256 end = auction.getAuction(1).expiresAt;
+        vm.warp(end - 30 minutes); // inside the exit lock
+        auction.setPaused(true);
+        vm.warp(end + 5 days);
+        vm.prank(alice); vm.expectRevert("exit locked"); auction.exit();
+        auction.setPaused(false);
+        vm.prank(alice); vm.expectRevert("exit locked"); auction.exit();
+        // and a pause that begins with time to spare keeps exits open even past the old end
+        LiquidityMiningAuction fresh = new LiquidityMiningAuction(address(pndc), address(fee), _terms(warp), address(this));
+        fresh.setPaused(false);
+        vm.startPrank(carol); pndc.approve(address(fresh), ONE_T); fresh.deposit(1, ONE_T, block.timestamp + 300); vm.stopPrank();
+        fresh.setPaused(true);
+        vm.warp(fresh.getAuction(1).expiresAt + 1 days);
+        vm.prank(carol); fresh.exit();
+        assertEq(fresh.getPosition(1, carol), 0);
     }
 
     function testFuzz_pauseNeverShortensOrReopensExpired(uint256 before, uint256 len) public {
@@ -245,15 +290,28 @@ contract PauseClockAndFeeGuardTest is AuctionTest {
         else assertEq(newEnd - block.timestamp, end - (block.timestamp - len)); // remaining time preserved
     }
 
-    function test_depositFeeBlockedAfterRouterReclaim() public {
+    function test_depositFeeRequiresSentAndBridged() public {
         _deposit(bob, 2 * ONE_T);
         vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
-        auction.sendToWarp(1);
         fee.mint(address(this), 2 ether); fee.approve(address(auction), 2 ether);
+        vm.expectRevert("not sent to warp"); auction.depositFee(1, 1 ether);
+        MockWarpSink(warp).setAutoBridge(false);
+        auction.sendToWarp(1);
+        vm.expectRevert("not bridged"); auction.depositFee(1, 1 ether);
+        // router returns the lot to the winner (never bridged): fees can never be funded
+        MockWarpSink(warp).simulateReclaim(1);
+        vm.expectRevert("not bridged"); auction.depositFee(1, 1 ether);
+        assertEq(auction.getFeeVault(1).funded, 0);
+        assertEq(auction.totalFeeLiability(), 0);
+    }
+
+    function test_depositFeeAfterBridge() public {
+        _deposit(bob, 2 * ONE_T);
+        vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
+        auction.sendToWarp(1); // mock bridges immediately
+        fee.mint(address(this), 1 ether); fee.approve(address(auction), 1 ether);
         auction.depositFee(1, 1 ether);
-        MockWarpSink(warp).setReclaimed(1, true);
-        vm.expectRevert("reclaimed by router"); auction.depositFee(1, 1 ether);
-        auction.claimFor(1); // already funded fees stay claimable
+        auction.claimFor(1);
         assertEq(fee.balanceOf(bob), 1 ether);
     }
 }

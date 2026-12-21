@@ -152,6 +152,7 @@ contract AuctionTest is Test {
         _deposit(bob, 3 * ONE_T); // winner
         vm.warp(block.timestamp + DURATION + 1);
         auction.finalize(1);
+        auction.sendToWarp(1); // fees are only funded for a bridged lot
 
         // POW-mining fees accrue into the auction's vault
         uint256 feeAmt = 5 ether;

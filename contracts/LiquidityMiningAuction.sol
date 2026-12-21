@@ -9,8 +9,8 @@ interface IERC20 {
 
 /// @notice Contract that receives the winning PNDC of a round. Called right after the transfer.
 interface IWarpSink { function notifyWarp(uint256 auctionId, uint256 pndcAmount) external; }
-/// @notice The router reports lots it returned to the winner instead of bridging.
-interface IWarpReclaimStatus { function reclaimed(uint256 auctionId) external view returns (bool); }
+/// @notice The router reports the deBridge submission of a bridged lot (zero until bridged).
+interface IWarpBridgeStatus { function bridged(uint256 auctionId) external view returns (bytes32); }
 
 /// @notice Round-bound English auction. Winning PNDC goes to an immutable warp sink contract
 /// (WarpRouter); that transfer is not evidence of wrapper minting or cross-chain delivery.
@@ -31,6 +31,9 @@ contract LiquidityMiningAuction {
     /// @notice After finalize, the winning PNDC must reach the warp sink within this period;
     /// afterwards only the winner can reclaim it.
     uint256 public constant WARP_GRACE_PERIOD = 14 days;
+    /// @notice finalize is blocked while paused (so the unpause clock credit always applies),
+    /// unless the pause has lasted this long: then settlement reopens so escrow is never frozen.
+    uint256 public constant PAUSE_SETTLEMENT_DELAY = 30 days;
     struct Terms {
         address warpDeposit;
         address protocolFeeRecipient;
@@ -164,7 +167,12 @@ contract LiquidityMiningAuction {
         require(p.active && p.amount > 0, "no position");
         Auction storage a = auctions[id];
         if (a.finalized) require(msg.sender != a.winner, "winner locked");
-        else {
+        else if (isPaused) {
+            // The clock is frozen at pausedAt (unpausing gives the time back), so judge the
+            // exit lock by the time that was left when the pause began.
+            require(a.expiresAt > pausedAt, "await settlement");
+            require(a.expiresAt - pausedAt > EXIT_LOCK_WINDOW, "exit locked");
+        } else {
             require(block.timestamp < a.expiresAt, "await settlement");
             require(a.expiresAt - block.timestamp > EXIT_LOCK_WINDOW, "exit locked");
         }
@@ -183,9 +191,11 @@ contract LiquidityMiningAuction {
         require(auctionToken.transfer(msg.sender, amount), "refund failed");
         emit Exited(id, msg.sender, amount);
     }
-    /// @notice At most MAX_PARTICIPANTS entries. Safe settlement remains available while paused.
+    /// @notice At most MAX_PARTICIPANTS entries. Blocked while paused (the paused time is credited
+    /// back on unpause), except after PAUSE_SETTLEMENT_DELAY of continuous pause.
     function finalize(uint256 expectedAuctionId) external nonReentrant {
         require(hasLaunched, "not launched");
+        require(!isPaused || block.timestamp >= pausedAt + PAUSE_SETTLEMENT_DELAY, "paused");
         require(expectedAuctionId == currentAuctionId, "wrong auction");
         Auction storage a = auctions[expectedAuctionId];
         require(block.timestamp >= a.expiresAt, "not ended");
@@ -225,7 +235,8 @@ contract LiquidityMiningAuction {
         emit SentToWarp(id, amount, recipient);
     }
     /// @notice Escape hatch: if the winning stake was not sent to warp within WARP_GRACE_PERIOD,
-    /// the winner takes it back. Works while paused. No further fees can be funded for the round.
+    /// the winner takes it back. Works while paused. Fees can never have been funded for such a
+    /// round (depositFee requires a bridged lot), so the winner keeps no fee rights.
     function reclaimWinningBid(uint256 id) external nonReentrant {
         Auction storage a = auctions[id];
         require(a.finalized && msg.sender == a.winner && a.winner != address(0), "only winner");
@@ -239,13 +250,16 @@ contract LiquidityMiningAuction {
         require(auctionToken.transfer(a.winner, amount), "reclaim failed");
         emit WinningBidReclaimed(id, a.winner, amount);
     }
-    /// @notice Fund gross eligible fees; split is enforced by immutable round terms.
+    /// @notice Fund gross eligible fees; split is enforced by immutable round terms. Only for
+    /// rounds whose PNDC was sent to warp AND bridged by the router. Winner reclaims (here or in
+    /// the router) are only possible before bridging, so funded fees always belong to a round
+    /// whose liquidity actually left for Solana.
     function depositFee(uint256 id, uint256 amount) external nonReentrant {
         require(amount > 0, "amount zero");
         require(auctions[id].finalized, "not finalized");
         require(auctions[id].winner != address(0), "no winner");
-        require(!winnerReclaimed[id], "reclaimed");
-        require(!IWarpReclaimStatus(warpSink).reclaimed(id), "reclaimed by router");
+        require(auctions[id].sentToWarp, "not sent to warp");
+        require(IWarpBridgeStatus(warpSink).bridged(id) != bytes32(0), "not bridged");
         Terms storage terms = auctionTerms[id];
         uint256 winnerAmount = (amount / 10_000) * terms.winnerShareBps
             + ((amount % 10_000) * terms.winnerShareBps) / 10_000;

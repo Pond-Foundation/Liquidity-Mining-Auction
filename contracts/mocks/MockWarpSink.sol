@@ -8,10 +8,16 @@ contract MockWarpSink {
     uint256 public lastAmount;
     bool public shouldRevert;
     mapping(uint256 => bool) public reclaimed;
+    mapping(uint256 => bytes32) public bridged;
+    /// When true (default) a notified lot is treated as bridged at once.
+    bool public autoBridge = true;
     function setRevert(bool v) external { shouldRevert = v; }
-    function setReclaimed(uint256 id, bool v) external { reclaimed[id] = v; }
+    function setAutoBridge(bool v) external { autoBridge = v; }
+    /// Simulates router.reclaim: the lot was returned to the winner and never bridged.
+    function simulateReclaim(uint256 id) external { reclaimed[id] = true; bridged[id] = bytes32(0); }
     function notifyWarp(uint256 auctionId, uint256 pndcAmount) external {
         require(!shouldRevert, "sink reverted");
         calls++; lastAuctionId = auctionId; lastAmount = pndcAmount;
+        if (autoBridge) bridged[auctionId] = keccak256(abi.encode(auctionId, pndcAmount));
     }
 }

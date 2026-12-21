@@ -81,6 +81,12 @@ contract WarpRouterForkTest is Test {
         assertTrue(sid != bytes32(0));
 
         _checkLogs(vm.getRecordedLogs(), router, sid, wpondOut, expectedAuto);
+
+        // fee funding opens only now that the live router reports the lot as bridged
+        feeToken.mint(address(this), 1 ether); feeToken.approve(address(auction), 1 ether);
+        auction.depositFee(1, 1 ether);
+        auction.claimFor(1);
+        assertEq(feeToken.balanceOf(bidder), 1 ether);
     }
 
     function _checkLogs(Vm.Log[] memory logs, WarpRouter router, bytes32 sid, uint256 wpondOut, bytes memory expectedAuto) internal {

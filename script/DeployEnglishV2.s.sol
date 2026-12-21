@@ -9,7 +9,8 @@ import {WarpRouter} from "../contracts/WarpRouter.sol";
 /// Required env: AUCTION_OWNER_MULTISIG, AUCTION_FEE_TOKEN, AUCTION_WINNER_SHARE_BPS,
 /// AUCTION_PROTOCOL_FEE_RECIPIENT, AUCTION_POLICY_HASH, WARP_SOLANA_RECEIVER (bytes32 of a
 /// DEDICATED Solana wallet pubkey; zero and the shared bot wallets are rejected). The same
-/// multisig owns the router, where its only power is the 7-day timelocked receiver rotation.
+/// multisig owns the router, where it can only rotate the receiver (7-day timelock) and set the
+/// claimer-fee cap (raises 7-day timelocked, lowering immediate, ceiling 50 bps; starts at 0).
 /// Use a hardware wallet or Foundry keystore; this script never reads a raw private key.
 contract DeployEnglishV2 is Script {
     address constant PNDC = 0x423f4e6138E475D85CF7Ea071AC92097Ed631eea;

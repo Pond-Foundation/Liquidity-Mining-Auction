@@ -21,12 +21,15 @@ contract IntegrationTest is AuctionTest {
         same.setPaused(false);
         vm.startPrank(alice); pndc.approve(address(same), ONE_T); same.deposit(1, ONE_T, block.timestamp + 300); vm.stopPrank();
         vm.warp(same.getAuction(1).expiresAt); same.finalize(1);
+        vm.prank(bob); pndc.approve(address(same), ONE_T);
+        vm.prank(bob); same.deposit(2, ONE_T, block.timestamp + 300); // round 2 escrow stays reserved
+        same.sendToWarp(1);
         pndc.mint(address(this), 123); pndc.approve(address(same), 123); same.depositFee(1, 123);
         vm.expectRevert("reserved funds"); same.recoverSurplus(IERC20(address(pndc)), bob, 1);
         same.claimFor(1);
         assertEq(pndc.balanceOf(address(same)), ONE_T);
         vm.expectRevert("reserved funds"); same.recoverSurplus(IERC20(address(pndc)), bob, 1);
-        same.sendToWarp(1);
+        vm.prank(bob); same.exit();
         assertEq(pndc.balanceOf(address(same)), 0);
         assertEq(same.totalEscrowed(), 0); assertEq(same.totalFeeLiability(), 0);
     }
@@ -36,7 +39,7 @@ contract IntegrationTest is AuctionTest {
         LiquidityMiningAuction split = new LiquidityMiningAuction(address(pndc), address(fee), terms, address(this));
         split.setPaused(false);
         vm.startPrank(alice); pndc.approve(address(split), ONE_T); split.deposit(1, ONE_T, block.timestamp + 300); vm.stopPrank();
-        vm.warp(split.getAuction(1).expiresAt); split.finalize(1);
+        vm.warp(split.getAuction(1).expiresAt); split.finalize(1); split.sendToWarp(1);
         uint256 total = uint256(first) + second; fee.mint(address(this), total); fee.approve(address(split), total);
         split.depositFee(1, first); if (uint256(first) * share / 10000 > 0) split.claimFor(1);
         split.depositFee(1, second); if (uint256(second) * share / 10000 > 0) split.claimFor(1);
@@ -73,11 +76,19 @@ contract IntegrationTest is AuctionTest {
         (address nextSink, address nextFee,,) = auction.auctionTerms(2);
         assertEq(nextSink, warp); assertEq(nextFee, bob);
     }
-    function test_pauseStopsReleaseButAllowsSettlementAndRefunds() public {
+    function test_pauseStopsSettlementAndReleaseButKeepsRefunds() public {
         _deposit(alice, ONE_T); _deposit(bob, 2 * ONE_T);
+        vm.warp(auction.getAuction(1).expiresAt - 1 days);
         auction.setPaused(true);
+        vm.warp(auction.getAuction(1).expiresAt + 1);
+        vm.expectRevert("paused"); auction.finalize(1);
+        // the clock is frozen at the pause, which began a day before the end: exits stay open
+        vm.prank(alice); auction.exit();
+        assertEq(auction.getPosition(1, alice), 0);
+        auction.setPaused(false);
         vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
-        vm.prank(alice); auction.exitAuction(1);
+        assertEq(auction.getAuction(1).winner, bob);
+        auction.setPaused(true);
         vm.expectRevert("paused"); auction.sendToWarp(1);
     }
     function test_roundBoundDepositAndFinalizeRejectStaleIdentity() public {
@@ -91,14 +102,14 @@ contract IntegrationTest is AuctionTest {
         pndc.mint(address(auction), 7);
         auction.recoverSurplus(IERC20(address(pndc)), bob, 7);
         assertEq(pndc.balanceOf(address(auction)), ONE_T);
-        vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
+        vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1); auction.sendToWarp(1);
         fee.mint(address(this), 1 ether); fee.approve(address(auction), 1 ether);
         auction.depositFee(1, 1 ether);
         vm.expectRevert("reserved funds"); auction.recoverSurplus(IERC20(address(fee)), bob, 1);
     }
     function test_claimsRemainRepeatableAndSponsorCannotRedirect() public {
         _deposit(alice, ONE_T);
-        vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
+        vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1); auction.sendToWarp(1);
         fee.mint(address(this), 3 ether); fee.approve(address(auction), 3 ether);
         auction.depositFee(1, 1 ether);
         vm.prank(bob); auction.claimFor(1);
@@ -116,7 +127,7 @@ contract IntegrationTest is AuctionTest {
         LiquidityMiningAuction split = new LiquidityMiningAuction(address(pndc), address(fee), terms, address(this));
         split.setPaused(false);
         vm.startPrank(alice); pndc.approve(address(split), ONE_T); split.deposit(1, ONE_T, block.timestamp + 300); vm.stopPrank();
-        vm.warp(split.getAuction(1).expiresAt); split.finalize(1);
+        vm.warp(split.getAuction(1).expiresAt); split.finalize(1); split.sendToWarp(1);
         fee.mint(address(this), 101); fee.approve(address(split), 101); split.depositFee(1, 101);
         assertEq(split.getFeeVault(1).funded, 50);
         assertEq(split.protocolFees(carol), 51);

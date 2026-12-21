@@ -128,6 +128,19 @@ contract WarpRouterTest is Test {
         vm.expectRevert("nothing pending"); router.reclaim(id);
     }
 
+    function test_feeFundingFollowsRealRouterState() public {
+        uint256 id = _win(alice, ONE_T); auction.sendToWarp(id);
+        fee.mint(address(this), 2 ether); fee.approve(address(auction), 2 ether);
+        vm.expectRevert("not bridged"); auction.depositFee(id, 1 ether);
+        router.bridge{value: 0.001 ether}(id);
+        auction.depositFee(id, 1 ether);
+        assertEq(auction.getFeeVault(id).funded, 1 ether);
+        // a lot the router reclaims was never bridged, so it can never be funded
+        uint256 id2 = _win(bob, ONE_T); auction.sendToWarp(id2);
+        vm.warp(block.timestamp + 30 days); router.reclaim(id2);
+        vm.expectRevert("not bridged"); auction.depositFee(id2, 1 ether);
+    }
+
     function test_reclaimBlockedAfterBridge() public {
         uint256 id = _win(alice, ONE_T); auction.sendToWarp(id);
         router.bridge{value: 0.001 ether}(id);

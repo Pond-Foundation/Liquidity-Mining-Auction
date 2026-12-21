@@ -31,7 +31,7 @@ bidder --deposit--> Auction (escrow)
 | Bidder | Bid, top up, exit until the last hour | Exit in the last hour, pull a winning stake, re-enter |
 | Sniper | Bid in the final minutes | End a round with a last-second bid: every late bid buys rivals 15 more minutes, up to a 24 h cap |
 | Anyone | `finalize`, `sendToWarp`, `bridge`, `bridgeWithExecutionFee`, `activateReceiver`, router `reclaim`, `claimFor` | Pick a recipient: every path pays a fixed address (winner, router, current receiver). The one discretionary input is the execution fee. It is disabled (cap 0) unless the owner enabled it, and never exceeds the active cap (≤ 0.5 %) |
-| Auction owner (multisig) | Pause bids and `sendToWarp` (paused time is given back to the round), schedule future share/recipient/policy, recover true surplus | Change the warp sink, touch escrow or fee liabilities, change open-round terms, block refunds, settlement, claims or the escape |
+| Auction owner (multisig) | Pause bids, `finalize` and `sendToWarp` (the paused time is given back to the round), schedule future share/recipient/policy, recover true surplus | Change the warp sink, touch escrow or fee liabilities, change open-round terms, block refunds, claims or the escape, or block settlement for more than 30 days |
 | Router owner (same multisig) | Propose a new Solana receiver (applies only to bridges after a 7-day timelock, events emitted) and cancel a proposal before it is due. Raise `executionFeeCapBps` (7-day timelock, `ExecutionFeeCapProposed`), lower it immediately, or cancel a pending raise | Touch PNDC/wPOND, change the auction, gate, wrapper or deBridge fees, rotate instantly, rotate to zero or a shared wallet, redirect a lot that is already bridged, raise the fee cap instantly or above 50 bps |
 | Wrapper owner EOA `0xc687…d78E` | Grant or revoke solver, so it can block bridging | Take PNDC held by the router (revoking solver leads to the 30-day `reclaim`) |
 | deBridge | Delay or censor claims; change fees within its own governance | — (trusted for delivery, see below) |
@@ -45,8 +45,8 @@ bidder --deposit--> Auction (escrow)
 5. For a finalized round, at most one of `sendToWarp` or `reclaimWinningBid` succeeds. The choice depends only on time and never on pause state, and once the grace period ends the winner always has an exit (`testFuzz_sendAndReclaimMutuallyExclusive`).
 6. Router: each `auctionId` is notified once and bridged or reclaimed once. A bridge executed before a rotation's activation time always uses the old receiver (`test_rotationTimelockAndEvents`). PNDC balance ≥ `totalPending`. Only the auction can notify, and only for PNDC already received. `bridge` leaves no PNDC, wPOND or ETH behind, and the caller pays exactly `quoteFee()`.
 7. 18→3 decimals: lots must be multiples of 1e15 (always true for whole-billion bids) or `notifyWarp` reverts. `wpondOut == pndcIn / 1e15` is checked after `warp`.
-8. Fee funding is blocked once the winner reclaimed in the auction or the router reclaimed the lot (`test_depositFeeBlockedAfterRouterReclaim`); already-funded fees stay claimable.
-9. Pausing never costs bidders time: after unpause the live round keeps exactly the remaining time it had at pause (`testFuzz_pauseNeverShortensOrReopensExpired`).
+8. Fees can only be funded for a round that was sent to warp and bridged (`router.bridged(id) != 0`). Both PNDC-return paths (`reclaimWinningBid` and `router.reclaim`) exist only before bridging, so no round ever has both a returned stake and funded fees (`test_depositFeeRequiresSentAndBridged`, `test_feeFundingFollowsRealRouterState`, `test_winnerReclaimsAfterGraceEvenWhilePaused`).
+9. Pausing never costs bidders time. `finalize` is blocked while paused, exits are judged by the time left at the pause, and after unpause the live round keeps exactly that remaining time (`test_poc_finalizeBlockedDuringPauseThenEndMoves`, `testFuzz_pauseNeverShortensOrReopensExpired`, `test_pausedExitUsesFrozenClock`). The only exception is a pause of 30+ days, after which settlement reopens (`test_longPauseReopensSettlementAndCreditsOnlyOverlap`).
 
 ## Wrapper behaviour, verified on a mainnet fork (2026-12-20)
 
@@ -79,14 +79,16 @@ bidder --deposit--> Auction (escrow)
    - Only the multisig can raise the cap. A raise waits 7 days and emits `ExecutionFeeCapProposed`, so the hub can alert. Lowering (to 0 included) is immediate and drops any pending raise. The hard ceiling is 50 bps.
    - With the cap at 0, the worst case is that the receiver must claim, which is the expected flow anyway.
 5. **Fee token.** It must be a plain ERC-20 without fee-on-transfer (exact-transfer checks revert otherwise).
-6. **Auction owner multisig.** It can pause, which delays `sendToWarp`; bidding time is given back on unpause. After 14 days the winner can exit regardless.
+6. **Auction owner multisig.** It can pause, which delays settlement and `sendToWarp`. Bidding time is given back on unpause, settlement reopens after a 30-day pause, and 14 days after settlement the winner can exit regardless.
 
 ## Residual risks and notes
 
-- A winner whose stake is never sent within 14 days gets the PNDC back and keeps any fees already funded; new funding is blocked. Off-chain fee funding should wait until `sentToWarp`.
+- A winner whose stake is never sent within 14 days gets the PNDC back. Such a round can never have been funded, because funding requires a bridged lot, so there are no fees to refund or forfeit.
 - Soft close can stretch a round by up to 24 h, which delays the next round's start by the same amount.
-- If a round's PNDC is reclaimed from the router after 30 days, the auction still shows `sentToWarp = true`. Indexers should read `router.reclaimed(id)`; the auction itself refuses further `depositFee` for that round.
+- If a round's PNDC is reclaimed from the router after 30 days, the auction still shows `sentToWarp = true`. Indexers should read `router.reclaimed(id)`. The auction never accepted fees for that round, since it was never bridged.
 - The pause clock extends the round by the paused time even if the round would have ended during the pause; a round that had already expired before the pause stays expired.
+- After a 30-day pause, anyone may finalize mid-pause. That round gets no clock credit, and the next round starts mid-pause and is credited only for its own share of the pause.
+- Fee funding depends on the router's `bridged(id)`, which is set only after deBridgeGate accepted the send. It does not prove Solana delivery, so the hub should still confirm the Solana credit before funding.
 - The router owner is immutable (no ownership transfer). If the multisig is lost, the current receiver keeps working but can never be rotated.
 - `finalize` iterates over at most 256 participants (well under 5M gas, tested).
 
@@ -96,6 +98,7 @@ bidder --deposit--> Auction (escrow)
 - [ ] Create a **dedicated** Solana receiver wallet (not the shared `1orFC…` or `AYg4d…` bot wallets) and confirm its bytes32 from two sources.
 - [ ] Do one small real wPOND send with `bridge(id)` and self-claim it on Solana with the receiver key (fee 0, matching the observed mainnet pattern). Optional: test whether claimers pick up an execution-fee send before ever raising the cap.
 - [ ] Hub: alert on `ReceiverProposed` / `ReceiverRotated` / `ExecutionFeeCapProposed`. Bridge with `bridge(id)` and self-claim on Solana with the receiver key. Confirm `executionFeeCapBps() == 0` after deploy, and only raise it if self-claim proves unworkable.
+- [ ] `make test-all` green on the release commit.
 - [ ] Deploy the multisig first. Run `DeployEnglishV2` as a simulation, then broadcast with a hardware wallet or keystore. Record the receipts.
 - [ ] Verify both contracts' sources on Etherscan (same solc 0.8.26, optimizer 200).
 - [ ] Wrapper owner calls `0x4c68aafd(router, true)`, then confirm `solver(router) == true`.
