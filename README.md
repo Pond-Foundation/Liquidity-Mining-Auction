@@ -70,6 +70,17 @@ PNDC has 18 decimals and wPOND has 3. Auction lots are whole billions of PNDC, s
 
 Addresses depend on the deployer nonce; the real deployment will differ.
 
+### Full-round gas (256 slots, `test/FullRoundGas.t.sol`)
+
+A round filled to `MAX_PARTICIPANTS` = 256, with the smallest bid in the last slot so the eviction scan reads every slot (the worst case), then finalize over all 256 participants. Unit test (mock tokens, local EVM), measured 2026-12-21 on wonder-mbp:
+
+| Call | Gas | Asserted ceiling |
+| --- | --- | --- |
+| Outbidding deposit that evicts the smallest of 256 | 2,152,752 | < 2,600,000 (the hub's `FULL_ROUND_BID_GAS_LIMIT`) |
+| `finalize` with 256 participants | 2,139,265 | < 2,600,000 |
+
+Both stay far below the 30M block gas limit. The mainnet-fork figure above (full-round eviction deposit 2,150,744) agrees.
+
 See [INTEGRATION.md](INTEGRATION.md) for paused deployment and custody cutover, and Pond's `docs/auction-warp-integration.md` for the full admin/API/worker runbook. The UI is `/mining/bid`; admin controls are under `/ez/deepliquidity`.
 
 Run `make test` (`forge test`) for unit, fuzz and invariant tests (the fork tests report as skipped), and `make test-fork` for the live wrapper + deBridgeGate path on a read-only mainnet fork (`FORK_RPC` defaults to `https://ethereum-rpc.publicnode.com`; override with `make test-fork FORK_RPC=...`). `make test-all` runs both. The suite covers escrow/fee solvency, tie ordering, soft close and its cap, the exit lock, the grace escape, the pause clock and paused settlement, bridged-only fee funding, exact token movement, router exactly-once, execution-fee encoding and cap, receiver rotation, fee refunds, reentrancy, delayed ownership, immutable round rights and launch timing. See [AUDIT.md](AUDIT.md) for the threat model and release checklist.
