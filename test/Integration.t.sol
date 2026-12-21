@@ -5,7 +5,7 @@ import {LiquidityMiningAuction, IERC20} from "../contracts/LiquidityMiningAuctio
 
 contract IntegrationTest is AuctionTest {
     function test_deploymentIsPausedAndFirstLaunchGetsFullSevenDays() public {
-        LiquidityMiningAuction fresh = new LiquidityMiningAuction(address(pndc), address(fee), _terms(warp));
+        LiquidityMiningAuction fresh = new LiquidityMiningAuction(address(pndc), address(fee), _terms(warp), address(this));
         assertTrue(fresh.isPaused()); assertFalse(fresh.hasLaunched());
         vm.warp(block.timestamp + 14 days);
         vm.expectRevert("not launched"); fresh.finalize(1);
@@ -17,7 +17,7 @@ contract IntegrationTest is AuctionTest {
         assertEq(fresh.getAuction(1).expiresAt, expiry);
     }
     function test_sameTokenProtectsEscrowAndFeeLiabilityTogether() public {
-        LiquidityMiningAuction same = new LiquidityMiningAuction(address(pndc), address(pndc), _terms(warp));
+        LiquidityMiningAuction same = new LiquidityMiningAuction(address(pndc), address(pndc), _terms(warp), address(this));
         same.setPaused(false);
         vm.startPrank(alice); pndc.approve(address(same), ONE_T); same.deposit(1, ONE_T, block.timestamp + 300); vm.stopPrank();
         vm.warp(same.getAuction(1).expiresAt); same.finalize(1);
@@ -33,7 +33,7 @@ contract IntegrationTest is AuctionTest {
     function testFuzz_grossFeeSplitAndPartialClaimsConserveLiability(uint96 first, uint96 second, uint16 share) public {
         first = uint96(bound(first, 1, 1e25)); second = uint96(bound(second, 1, 1e25)); share = uint16(bound(share, 0, 10000));
         LiquidityMiningAuction.Terms memory terms = _terms(warp); terms.winnerShareBps = share; terms.protocolFeeRecipient = carol;
-        LiquidityMiningAuction split = new LiquidityMiningAuction(address(pndc), address(fee), terms);
+        LiquidityMiningAuction split = new LiquidityMiningAuction(address(pndc), address(fee), terms, address(this));
         split.setPaused(false);
         vm.startPrank(alice); pndc.approve(address(split), ONE_T); split.deposit(1, ONE_T, block.timestamp + 300); vm.stopPrank();
         vm.warp(split.getAuction(1).expiresAt); split.finalize(1);
@@ -62,12 +62,16 @@ contract IntegrationTest is AuctionTest {
     }
     function test_newTermsNeverRedirectExistingWinner() public {
         _deposit(alice, ONE_T);
-        auction.scheduleTerms(_terms(bob));
+        vm.expectRevert("invalid warp deposit"); auction.scheduleTerms(_terms(bob));
+        LiquidityMiningAuction.Terms memory next = _terms(warp); next.protocolFeeRecipient = bob; next.winnerShareBps = 1;
+        auction.scheduleTerms(next);
         vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
         auction.sendToWarp(1);
         assertEq(pndc.balanceOf(warp), ONE_T);
-        (address nextSink,,,) = auction.auctionTerms(2);
-        assertEq(nextSink, bob);
+        (address sink1, address fee1, uint16 share1,) = auction.auctionTerms(1);
+        assertEq(sink1, warp); assertEq(fee1, address(this)); assertEq(share1, 10000);
+        (address nextSink, address nextFee,,) = auction.auctionTerms(2);
+        assertEq(nextSink, warp); assertEq(nextFee, bob);
     }
     function test_pauseStopsReleaseButAllowsSettlementAndRefunds() public {
         _deposit(alice, ONE_T); _deposit(bob, 2 * ONE_T);
@@ -109,7 +113,7 @@ contract IntegrationTest is AuctionTest {
     function test_shareSplitConservesFeesAndPinsProtocolRecipient() public {
         LiquidityMiningAuction.Terms memory terms = _terms(warp);
         terms.winnerShareBps = 5000; terms.protocolFeeRecipient = carol;
-        LiquidityMiningAuction split = new LiquidityMiningAuction(address(pndc), address(fee), terms);
+        LiquidityMiningAuction split = new LiquidityMiningAuction(address(pndc), address(fee), terms, address(this));
         split.setPaused(false);
         vm.startPrank(alice); pndc.approve(address(split), ONE_T); split.deposit(1, ONE_T, block.timestamp + 300); vm.stopPrank();
         vm.warp(split.getAuction(1).expiresAt); split.finalize(1);

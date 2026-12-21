@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+import {AuctionTest} from "./LiquidityMiningAuction.t.sol";
+import {LiquidityMiningAuction} from "../contracts/LiquidityMiningAuction.sol";
+import {MockWarpSink} from "../contracts/mocks/MockWarpSink.sol";
+
+contract SoftCloseAndEscapeTest is AuctionTest {
+    function _end() internal view returns (uint256) { return auction.getAuction(1).expiresAt; }
+    function _settle(address winner, uint256 amt) internal {
+        _deposit(winner, amt);
+        vm.warp(_end()); auction.finalize(1);
+    }
+
+    /* ------------------------------------------------ soft close */
+
+    function test_constantsAreConsistent() public view {
+        assertEq(auction.SOFT_CLOSE_WINDOW(), 15 minutes);
+        assertEq(auction.MAX_EXTENSION(), 24 hours);
+        assertEq(auction.EXIT_LOCK_WINDOW(), 1 hours);
+        assertEq(auction.WARP_GRACE_PERIOD(), 14 days);
+        assertGt(auction.EXIT_LOCK_WINDOW(), auction.SOFT_CLOSE_WINDOW());
+        assertEq(auction.hardCloseAt(1), _end() + 24 hours);
+    }
+
+    function test_bidBeforeWindowDoesNotExtend() public {
+        uint256 end = _end();
+        vm.warp(end - 15 minutes);
+        _deposit(alice, ONE_T);
+        assertEq(_end(), end);
+    }
+
+    function test_lateBidExtendsToFifteenMinutes() public {
+        uint256 end = _end();
+        vm.warp(end - 1);
+        _deposit(alice, ONE_T);
+        assertEq(_end(), block.timestamp + 15 minutes);
+        // outbid right before the new end: extends again
+        vm.warp(_end() - 10);
+        _deposit(bob, 2 * ONE_T);
+        assertEq(_end(), block.timestamp + 15 minutes);
+        vm.warp(_end()); auction.finalize(1);
+        assertEq(auction.getAuction(1).winner, bob);
+    }
+
+    function test_extensionIsHardCapped() public {
+        uint256 cap = auction.hardCloseAt(1);
+        address[2] memory who = [alice, bob];
+        uint256 i;
+        while (block.timestamp < cap) {
+            vm.warp(_end() - 1);
+            if (block.timestamp >= _end()) break;
+            pndc.mint(who[i % 2], ONE_T);
+            _deposit(who[i % 2], ONE_T);
+            assertLe(_end(), cap);
+            ++i;
+            if (_end() == cap) break;
+        }
+        assertEq(_end(), cap);
+        vm.warp(cap);
+        vm.prank(alice); vm.expectRevert("auction ended"); auction.deposit(1, ONE_T, block.timestamp + 300);
+        auction.finalize(1);
+    }
+
+    function test_relaunchResetsHardClose() public {
+        LiquidityMiningAuction fresh = new LiquidityMiningAuction(address(pndc), address(fee), _terms(warp), address(this));
+        vm.warp(block.timestamp + 3 days);
+        fresh.setPaused(false);
+        assertEq(fresh.hardCloseAt(1), block.timestamp + 7 days + 24 hours);
+    }
+
+    function testFuzz_softCloseNeverExceedsCapOrShortens(uint256[6] memory offsets) public {
+        for (uint256 k; k < offsets.length; ++k) {
+            uint256 end = _end();
+            uint256 back = bound(offsets[k], 1, 2 hours);
+            uint256 at = end > back ? end - back : end - 1;
+            if (at > block.timestamp) vm.warp(at);
+            if (block.timestamp >= end) break;
+            address who = address(uint160(0xA000 + k));
+            pndc.mint(who, ONE_T);
+            vm.startPrank(who); pndc.approve(address(auction), ONE_T); auction.deposit(1, ONE_T, block.timestamp + 300); vm.stopPrank();
+            uint256 newEnd = _end();
+            assertGe(newEnd, end);
+            assertLe(newEnd, auction.hardCloseAt(1));
+            if (end - block.timestamp < 15 minutes) assertEq(newEnd, _min(block.timestamp + 15 minutes, auction.hardCloseAt(1)));
+            else assertEq(newEnd, end);
+        }
+    }
+
+    /* ------------------------------------------------ exit lock */
+
+    function test_exitLockedInFinalHour() public {
+        _deposit(alice, 3 * ONE_T);
+        vm.warp(_end() - 1 hours);
+        vm.prank(alice); vm.expectRevert("exit locked"); auction.exit();
+        vm.warp(_end() - 1);
+        vm.prank(alice); vm.expectRevert("exit locked"); auction.exit();
+    }
+
+    function test_exitAllowedJustBeforeLock() public {
+        _deposit(alice, 3 * ONE_T);
+        vm.warp(_end() - 1 hours - 1);
+        vm.prank(alice); auction.exit();
+        assertEq(auction.getPosition(1, alice), 0);
+    }
+
+    function test_fakeHighBidCannotBePulledAfterExtension() public {
+        _deposit(alice, ONE_T);
+        vm.warp(_end() - 5 minutes);
+        _deposit(bob, 4 * ONE_T); // last-second "fake" high bid
+        vm.prank(bob); vm.expectRevert("exit locked"); auction.exit();
+        vm.warp(_end()); auction.finalize(1);
+        assertEq(auction.getAuction(1).winner, bob);
+        vm.prank(bob); vm.expectRevert("winner locked"); auction.exitAuction(1);
+    }
+
+    function testFuzz_exitLockBoundary(uint256 secondsBeforeEnd) public {
+        _deposit(alice, ONE_T);
+        secondsBeforeEnd = bound(secondsBeforeEnd, 1, 2 hours);
+        vm.warp(_end() - secondsBeforeEnd);
+        vm.prank(alice);
+        if (secondsBeforeEnd <= 1 hours) { vm.expectRevert("exit locked"); auction.exit(); }
+        else { auction.exit(); assertEq(auction.getPosition(1, alice), 0); }
+    }
+
+    /* ------------------------------------------------ grace escape */
+
+    function test_sendToWarpNotifiesSink() public {
+        _settle(bob, 2 * ONE_T);
+        auction.sendToWarp(1);
+        assertEq(MockWarpSink(warp).calls(), 1);
+        assertEq(MockWarpSink(warp).lastAuctionId(), 1);
+        assertEq(MockWarpSink(warp).lastAmount(), 2 * ONE_T);
+    }
+
+    function test_sinkRevertRollsBackSend() public {
+        _settle(bob, 2 * ONE_T);
+        MockWarpSink(warp).setRevert(true);
+        vm.expectRevert("sink reverted"); auction.sendToWarp(1);
+        assertEq(pndc.balanceOf(address(auction)), 2 * ONE_T);
+        assertFalse(auction.getAuction(1).sentToWarp);
+    }
+
+    function test_winnerCannotReclaimDuringGrace() public {
+        _settle(bob, 2 * ONE_T);
+        vm.warp(block.timestamp + 14 days - 1);
+        vm.prank(bob); vm.expectRevert("grace period active"); auction.reclaimWinningBid(1);
+    }
+
+    function test_winnerReclaimsAfterGraceEvenWhilePaused() public {
+        _settle(bob, 2 * ONE_T);
+        auction.setPaused(true);
+        vm.warp(block.timestamp + 14 days);
+        vm.prank(alice); vm.expectRevert("only winner"); auction.reclaimWinningBid(1);
+        uint256 before = pndc.balanceOf(bob);
+        vm.prank(bob); auction.reclaimWinningBid(1);
+        assertEq(pndc.balanceOf(bob), before + 2 * ONE_T);
+        assertEq(auction.totalEscrowed(), 0);
+        assertTrue(auction.winnerReclaimed(1));
+        vm.prank(bob); vm.expectRevert("already settled"); auction.reclaimWinningBid(1);
+        auction.setPaused(false);
+        vm.expectRevert("reclaimed"); auction.sendToWarp(1);
+        fee.mint(address(this), 1 ether); fee.approve(address(auction), 1 ether);
+        vm.expectRevert("reclaimed"); auction.depositFee(1, 1 ether);
+    }
+
+    function test_sendToWarpClosesAtGraceDeadline() public {
+        _settle(bob, 2 * ONE_T);
+        vm.warp(block.timestamp + 14 days);
+        vm.expectRevert("warp window closed"); auction.sendToWarp(1);
+    }
+
+    function test_reclaimBlockedAfterSend() public {
+        _settle(bob, 2 * ONE_T);
+        auction.sendToWarp(1);
+        vm.warp(block.timestamp + 30 days);
+        vm.prank(bob); vm.expectRevert("already settled"); auction.reclaimWinningBid(1);
+    }
+
+    function test_noWinnerNoReclaim() public {
+        vm.warp(_end()); auction.finalize(1);
+        vm.warp(block.timestamp + 15 days);
+        vm.prank(address(0)); vm.expectRevert("only winner"); auction.reclaimWinningBid(1);
+    }
+
+    /// Exactly one of sendToWarp / reclaimWinningBid succeeds, decided only by time.
+    function testFuzz_sendAndReclaimMutuallyExclusive(uint256 delay, bool paused, bool trySendFirst) public {
+        _settle(bob, 2 * ONE_T);
+        delay = bound(delay, 0, 40 days);
+        vm.warp(block.timestamp + delay);
+        if (paused) auction.setPaused(true);
+        bool inWindow = delay < 14 days;
+        uint256 successes;
+        for (uint256 r; r < 2; ++r) {
+            bool doSend = (r == 0) == trySendFirst;
+            if (doSend) { try auction.sendToWarp(1) { ++successes; assertTrue(inWindow && !paused); } catch {} }
+            else { vm.prank(bob); try auction.reclaimWinningBid(1) { ++successes; assertFalse(inWindow); } catch {} }
+        }
+        assertLe(successes, 1);
+        if (!inWindow) assertEq(successes, 1); // winner always has a way out after the deadline
+        assertEq(pndc.balanceOf(address(auction)), auction.totalEscrowed());
+    }
+
+    function _min(uint256 a, uint256 b) internal pure returns (uint256) { return a < b ? a : b; }
+}

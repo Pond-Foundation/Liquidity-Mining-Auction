@@ -7,15 +7,28 @@ interface IERC20 {
     function balanceOf(address account) external view returns (uint256);
 }
 
-/// @notice Round-bound English auction. Winning PNDC goes to a pinned executor;
-/// that transfer is not evidence of wrapper minting or cross-chain delivery.
+/// @notice Contract that receives the winning PNDC of a round. Called right after the transfer.
+interface IWarpSink { function notifyWarp(uint256 auctionId, uint256 pndcAmount) external; }
+
+/// @notice Round-bound English auction. Winning PNDC goes to an immutable warp sink contract
+/// (WarpRouter); that transfer is not evidence of wrapper minting or cross-chain delivery.
 contract LiquidityMiningAuction {
-    uint256 public constant VERSION = 2;
+    uint256 public constant VERSION = 3;
     uint256 public constant AUCTION_DURATION = 7 days;
     uint256 public constant MIN_BID = 1_000_000_000_000 ether;
     uint256 public constant ONE_BILLION = 1_000_000_000 ether;
     uint256 public constant MAX_PARTICIPANTS = 256;
     uint256 public constant OWNERSHIP_DELAY = 2 days;
+    /// @notice A bid placed this close to the end pushes the end to `now + SOFT_CLOSE_WINDOW`.
+    uint256 public constant SOFT_CLOSE_WINDOW = 15 minutes;
+    /// @notice Total soft-close extension can never exceed this past the scheduled end.
+    uint256 public constant MAX_EXTENSION = 24 hours;
+    /// @notice Exits are blocked once the round is this close to its (current) end. Must exceed
+    /// SOFT_CLOSE_WINDOW so an extension can never reopen the exit door.
+    uint256 public constant EXIT_LOCK_WINDOW = 1 hours;
+    /// @notice After finalize, the winning PNDC must reach the warp sink within this period;
+    /// afterwards only the winner can reclaim it.
+    uint256 public constant WARP_GRACE_PERIOD = 14 days;
     struct Terms {
         address warpDeposit;
         address protocolFeeRecipient;
@@ -34,6 +47,8 @@ contract LiquidityMiningAuction {
     struct FeeVault { uint256 funded; uint256 claimed; }
     IERC20 public immutable auctionToken;
     IERC20 public immutable feeToken;
+    /// @notice Every round's `warpDeposit` must equal this contract (the WarpRouter).
+    address public immutable warpSink;
     address public owner;
     address public pendingOwner;
     uint256 public ownershipReadyAt;
@@ -51,6 +66,10 @@ contract LiquidityMiningAuction {
     uint256 private entered;
     bool public isPaused;
     bool public hasLaunched;
+    /// @notice Latest possible end of a round: its scheduled end plus MAX_EXTENSION.
+    mapping(uint256 => uint256) public hardCloseAt;
+    mapping(uint256 => uint256) public finalizedAt;
+    mapping(uint256 => bool) public winnerReclaimed;
 
     event AuctionStarted(uint256 indexed auctionId, uint256 startAt, uint256 expiresAt);
     event TermsScheduled(address warpDeposit, address protocolFeeRecipient, uint16 winnerShareBps, bytes32 policyHash);
@@ -66,29 +85,36 @@ contract LiquidityMiningAuction {
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event ContractPaused(bool isPaused);
     event SurplusRecovered(address indexed token, address indexed recipient, uint256 amount);
+    event AuctionExtended(uint256 indexed auctionId, uint256 newExpiresAt);
+    event WinningBidReclaimed(uint256 indexed auctionId, address indexed winner, uint256 amount);
 
     modifier onlyOwner() { require(msg.sender == owner, "not owner"); _; }
     modifier nonReentrant() { require(entered == 0, "reentrant"); entered = 1; _; entered = 0; }
     modifier notPaused() { require(!isPaused, "paused"); _; }
 
-    constructor(address pndc, address rewardToken, Terms memory terms) {
+    /// @param initialOwner Multisig that owns the auction from the first block (no EOA hand-off).
+    constructor(address pndc, address rewardToken, Terms memory terms, address initialOwner) {
         require(pndc.code.length > 0 && rewardToken.code.length > 0, "invalid token");
+        require(terms.warpDeposit.code.length > 0, "warp sink not a contract");
+        require(initialOwner != address(0), "zero owner");
+        warpSink = terms.warpDeposit;
         _validateTerms(terms);
         auctionToken = IERC20(pndc);
         feeToken = IERC20(rewardToken);
-        owner = msg.sender;
+        owner = initialOwner;
         nextTerms = terms;
         isPaused = true;
         _startNewAuction();
     }
     function _validateTerms(Terms memory terms) internal view {
-        require(terms.warpDeposit != address(0) && terms.warpDeposit != address(this), "invalid warp deposit");
+        require(terms.warpDeposit == warpSink && terms.warpDeposit != address(this), "invalid warp deposit");
         require(terms.protocolFeeRecipient != address(0) && terms.protocolFeeRecipient != address(this), "invalid fee recipient");
         require(terms.winnerShareBps <= 10_000 && terms.policyHash != bytes32(0), "invalid policy");
     }
     function _startNewAuction() internal {
         uint256 id = ++currentAuctionId;
         auctions[id] = Auction(block.timestamp, block.timestamp + AUCTION_DURATION, false, address(0), 0, false);
+        hardCloseAt[id] = block.timestamp + AUCTION_DURATION + MAX_EXTENSION;
         auctionTerms[id] = nextTerms;
         emit AuctionStarted(id, block.timestamp, block.timestamp + AUCTION_DURATION);
         emit TermsActivated(id, nextTerms.warpDeposit, nextTerms.protocolFeeRecipient, nextTerms.winnerShareBps, nextTerms.policyHash);
@@ -110,8 +136,21 @@ contract LiquidityMiningAuction {
         p.amount += amount;
         p.sequence = ++sequence;
         totalEscrowed += amount;
+        _softClose(auctionId);
         _receiveExact(auctionToken, amount);
         emit Deposited(auctionId, msg.sender, amount, p.amount);
+    }
+    /// @dev Any bid inside the soft-close window extends the end, capped at hardCloseAt.
+    function _softClose(uint256 id) internal {
+        Auction storage a = auctions[id];
+        if (a.expiresAt - block.timestamp >= SOFT_CLOSE_WINDOW) return;
+        uint256 extended = block.timestamp + SOFT_CLOSE_WINDOW;
+        uint256 cap = hardCloseAt[id];
+        if (extended > cap) extended = cap;
+        if (extended > a.expiresAt) {
+            a.expiresAt = extended;
+            emit AuctionExtended(id, extended);
+        }
     }
     function exit() external nonReentrant { _exit(currentAuctionId); }
     function exitAuction(uint256 id) external nonReentrant { _exit(id); }
@@ -120,7 +159,10 @@ contract LiquidityMiningAuction {
         require(p.active && p.amount > 0, "no position");
         Auction storage a = auctions[id];
         if (a.finalized) require(msg.sender != a.winner, "winner locked");
-        else require(block.timestamp < a.expiresAt, "await settlement");
+        else {
+            require(block.timestamp < a.expiresAt, "await settlement");
+            require(a.expiresAt - block.timestamp > EXIT_LOCK_WINDOW, "exit locked");
+        }
         uint256 amount = p.amount;
         p.amount = 0;
         p.active = false;
@@ -152,14 +194,19 @@ contract LiquidityMiningAuction {
             }
         }
         a.finalized = true;
+        finalizedAt[expectedAuctionId] = block.timestamp;
         emit AuctionFinalized(expectedAuctionId, a.winner, a.winningBid);
         _startNewAuction();
     }
+    /// @notice Permissionless; only inside WARP_GRACE_PERIOD after finalize. Mutually exclusive
+    /// with reclaimWinningBid: before the deadline only this can move the stake, after it only the winner.
     function sendToWarp(uint256 id) external notPaused nonReentrant {
         Auction storage a = auctions[id];
         require(a.finalized, "not finalized");
         require(a.winner != address(0), "no winner");
         require(!a.sentToWarp, "already sent");
+        require(!winnerReclaimed[id], "reclaimed");
+        require(block.timestamp < finalizedAt[id] + WARP_GRACE_PERIOD, "warp window closed");
         uint256 amount = positions[id][a.winner].amount;
         require(amount > 0, "nothing to send");
         positions[id][a.winner].amount = 0;
@@ -169,13 +216,30 @@ contract LiquidityMiningAuction {
         uint256 beforeBalance = auctionToken.balanceOf(recipient);
         require(auctionToken.transfer(recipient, amount), "warp transfer failed");
         require(auctionToken.balanceOf(recipient) == beforeBalance + amount, "inexact warp transfer");
+        IWarpSink(recipient).notifyWarp(id, amount);
         emit SentToWarp(id, amount, recipient);
+    }
+    /// @notice Escape hatch: if the winning stake was not sent to warp within WARP_GRACE_PERIOD,
+    /// the winner takes it back. Works while paused. No further fees can be funded for the round.
+    function reclaimWinningBid(uint256 id) external nonReentrant {
+        Auction storage a = auctions[id];
+        require(a.finalized && msg.sender == a.winner && a.winner != address(0), "only winner");
+        require(!a.sentToWarp && !winnerReclaimed[id], "already settled");
+        require(block.timestamp >= finalizedAt[id] + WARP_GRACE_PERIOD, "grace period active");
+        uint256 amount = positions[id][a.winner].amount;
+        require(amount > 0, "nothing to reclaim");
+        positions[id][a.winner].amount = 0;
+        totalEscrowed -= amount;
+        winnerReclaimed[id] = true;
+        require(auctionToken.transfer(a.winner, amount), "reclaim failed");
+        emit WinningBidReclaimed(id, a.winner, amount);
     }
     /// @notice Fund gross eligible fees; split is enforced by immutable round terms.
     function depositFee(uint256 id, uint256 amount) external nonReentrant {
         require(amount > 0, "amount zero");
         require(auctions[id].finalized, "not finalized");
         require(auctions[id].winner != address(0), "no winner");
+        require(!winnerReclaimed[id], "reclaimed");
         Terms storage terms = auctionTerms[id];
         uint256 winnerAmount = (amount / 10_000) * terms.winnerShareBps
             + ((amount % 10_000) * terms.winnerShareBps) / 10_000;
@@ -239,6 +303,7 @@ contract LiquidityMiningAuction {
             Auction storage first = auctions[1];
             first.startAt = block.timestamp;
             first.expiresAt = block.timestamp + AUCTION_DURATION;
+            hardCloseAt[1] = first.expiresAt + MAX_EXTENSION;
             emit AuctionStarted(1, first.startAt, first.expiresAt);
         }
         isPaused = paused;

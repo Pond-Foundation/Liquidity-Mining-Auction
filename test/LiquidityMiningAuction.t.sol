@@ -5,13 +5,14 @@ import {Test} from "forge-std/Test.sol";
 import {LiquidityMiningAuction, IERC20} from "../contracts/LiquidityMiningAuction.sol";
 import {MockERC20} from "../contracts/mocks/MockERC20.sol";
 import {ReentrantToken, IAuction} from "../contracts/mocks/ReentrantToken.sol";
+import {MockWarpSink} from "../contracts/mocks/MockWarpSink.sol";
 
 contract AuctionTest is Test {
     LiquidityMiningAuction internal auction;
     MockERC20 internal pndc;
     MockERC20 internal fee;
 
-    address internal warp = makeAddr("warp");
+    address internal warp = address(new MockWarpSink());
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
     address internal carol = makeAddr("carol");
@@ -26,7 +27,7 @@ contract AuctionTest is Test {
     function setUp() public {
         pndc = new MockERC20("Pond Coin", "PNDC");
         fee = new MockERC20("Fee Reward", "FEE");
-        auction = new LiquidityMiningAuction(address(pndc), address(fee), _terms(warp));
+        auction = new LiquidityMiningAuction(address(pndc), address(fee), _terms(warp), address(this));
         auction.setPaused(false);
         _fund(alice, 5 * ONE_T);
         _fund(bob, 5 * ONE_T);
@@ -213,7 +214,7 @@ contract AuctionTest is Test {
 
     function test_reentrancyGuardBlocksExitReenter() public {
         ReentrantToken evil = new ReentrantToken();
-        LiquidityMiningAuction a2 = new LiquidityMiningAuction(address(evil), address(fee), _terms(warp));
+        LiquidityMiningAuction a2 = new LiquidityMiningAuction(address(evil), address(fee), _terms(warp), address(this));
         a2.setPaused(false);
         evil.mint(alice, 3 * ONE_T);
         vm.prank(alice);

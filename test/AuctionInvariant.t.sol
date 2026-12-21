@@ -4,6 +4,7 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {LiquidityMiningAuction} from "../contracts/LiquidityMiningAuction.sol";
 import {MockERC20} from "../contracts/mocks/MockERC20.sol";
+import {MockWarpSink} from "../contracts/mocks/MockWarpSink.sol";
 
 uint256 constant ONE_T = 1_000_000_000_000 ether;
 uint256 constant ONE_BILLION = 1_000_000_000 ether;
@@ -75,7 +76,7 @@ contract AuctionInvariantTest is Test {
     function setUp() public {
         pndc = new MockERC20("Pond Coin", "PNDC");
         MockERC20 feeTok = new MockERC20("Fee Reward", "FEE");
-        auction = new LiquidityMiningAuction(address(pndc), address(feeTok), LiquidityMiningAuction.Terms(makeAddr("warp"), address(this), 10000, keccak256("test-policy")));
+        auction = new LiquidityMiningAuction(address(pndc), address(feeTok), LiquidityMiningAuction.Terms(address(new MockWarpSink()), address(this), 10000, keccak256("test-policy")), address(this));
         auction.setPaused(false);
         handler = new Handler(auction, pndc);
         targetContract(address(handler));
