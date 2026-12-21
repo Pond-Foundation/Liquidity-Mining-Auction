@@ -56,6 +56,55 @@ contract WarpGraceTest is AuctionTest {
         vm.prank(bob); auction.reclaimWinningBid(1);
     }
 
+    /// Round-15 finding: a pause after the deadline used to move it forward again, closing the
+    /// open reclaim and reopening sendToWarp. Once passed, the deadline is final.
+    function test_pauseAfterDeadlineKeepsReclaimOpen() public {
+        uint256 fin = _settle(bob, 2 * ONE_T);
+        auction.setPaused(true);
+        vm.warp(fin + 3 days);
+        auction.setPaused(false); // 3 days credited (the pause began before the deadline)
+        assertEq(auction.warpDeadline(1), fin + 17 days);
+        vm.warp(fin + 18 days); // deadline passed: reclaim is open
+        uint256 deadline = auction.warpDeadline(1);
+        assertLt(deadline, block.timestamp);
+        auction.setPaused(true);
+        vm.warp(fin + 25 days);
+        assertEq(auction.warpDeadline(1), deadline, "a pause after the deadline adds nothing");
+        auction.setPaused(false);
+        assertEq(auction.warpDeadline(1), deadline);
+        vm.expectRevert("warp window closed"); auction.sendToWarp(1);
+        auction.setPaused(true); // and again, while paused: the escape works
+        vm.warp(fin + 26 days);
+        assertEq(auction.warpDeadline(1), deadline);
+        vm.prank(bob); auction.reclaimWinningBid(1);
+        assertTrue(auction.winnerReclaimed(1));
+    }
+
+    function test_pauseBeforeDeadlineStillExtendsIt() public {
+        uint256 fin = _settle(bob, 2 * ONE_T);
+        vm.warp(fin + 13 days); // one day before the deadline
+        auction.setPaused(true);
+        vm.warp(fin + 20 days);
+        assertEq(auction.warpDeadline(1), fin + 21 days); // moves with the clock while paused
+        auction.setPaused(false);
+        assertEq(auction.warpDeadline(1), fin + 21 days);
+        vm.prank(bob); vm.expectRevert("grace period active"); auction.reclaimWinningBid(1);
+        auction.sendToWarp(1);
+        assertTrue(auction.getAuction(1).sentToWarp);
+    }
+
+    function test_pauseCreditStopsAfterMaxPauses() public {
+        uint256 fin = _settle(bob, 2 * ONE_T);
+        for (uint256 i; i < 40; ++i) { // 40 x 1 hour paused before the deadline
+            auction.setPaused(true);
+            vm.warp(block.timestamp + 1 hours);
+            auction.setPaused(false);
+            vm.warp(block.timestamp + 1);
+        }
+        // Only the first 32 pauses are credited (gas bound; later ones only favor the winner).
+        assertEq(auction.warpDeadline(1), fin + 14 days + 32 hours);
+    }
+
     function test_pauseBeforeFinalizeIsNotCredited() public {
         _deposit(bob, 2 * ONE_T);
         auction.setPaused(true);

@@ -88,6 +88,14 @@ contract LiquidityMiningAuction {
     uint256 public totalPausedTime;
     /// @dev pausedClock() when each round was finalized.
     mapping(uint256 => uint256) private pausedClockAtFinalize;
+    /// @dev Every pause's start time and totalPausedTime at that start (append-only).
+    struct PauseStart { uint64 at; uint192 clock; }
+    PauseStart[] private pauseLog;
+    /// @dev pauseLog.length when each round was finalized (its later pauses start there).
+    mapping(uint256 => uint256) private pauseLogAtFinalize;
+    /// @dev At most this many pauses after finalize are credited to a round's warp deadline
+    /// (bounds warpDeadline's gas; later pauses never extend it, which only favors the winner).
+    uint256 internal constant MAX_WARP_PAUSES = 32;
     /// @notice PNDC owed to bidders evicted from a full round (pull-style; see withdrawRefund).
     /// Counted in totalEscrowed until withdrawn.
     mapping(address => uint256) public refunds;
@@ -265,6 +273,7 @@ contract LiquidityMiningAuction {
         a.finalized = true;
         finalizedAt[expectedAuctionId] = block.timestamp;
         pausedClockAtFinalize[expectedAuctionId] = pausedClock();
+        pauseLogAtFinalize[expectedAuctionId] = pauseLog.length;
         emit AuctionFinalized(expectedAuctionId, a.winner, a.winningBid);
         _startNewAuction();
     }
@@ -276,11 +285,24 @@ contract LiquidityMiningAuction {
     /// @notice sendToWarp works before this time, reclaimWinningBid from it on. It is
     /// finalizedAt + WARP_GRACE_PERIOD plus the time paused since finalize (capped at
     /// MAX_WARP_PAUSE_CREDIT). While paused it moves forward with the clock until the cap.
+    /// Once the deadline has passed it is final: a pause that starts at or after it adds
+    /// nothing, so the winner's escape, once open, stays open and sendToWarp stays closed.
     function warpDeadline(uint256 id) public view returns (uint256) {
         require(auctions[id].finalized, "not finalized");
-        uint256 credit = pausedClock() - pausedClockAtFinalize[id];
-        if (credit > MAX_WARP_PAUSE_CREDIT) credit = MAX_WARP_PAUSE_CREDIT;
-        return finalizedAt[id] + WARP_GRACE_PERIOD + credit;
+        uint256 base = finalizedAt[id] + WARP_GRACE_PERIOD;
+        uint256 c0 = pausedClockAtFinalize[id];
+        uint256 i = pauseLogAtFinalize[id];
+        uint256 end = i + MAX_WARP_PAUSES;
+        for (uint256 n = pauseLog.length; i < n; ++i) {
+            PauseStart memory p = pauseLog[i];
+            // The deadline as it stood when this pause began (only earlier paused time counted).
+            uint256 before = _capCredit(uint256(p.clock) - c0);
+            if (i == end || p.at >= base + before) return base + before;
+        }
+        return base + _capCredit(pausedClock() - c0);
+    }
+    function _capCredit(uint256 credit) private pure returns (uint256) {
+        return credit > MAX_WARP_PAUSE_CREDIT ? MAX_WARP_PAUSE_CREDIT : credit;
     }
 
     /// @notice Permissionless; only before warpDeadline(id). Mutually exclusive
@@ -397,6 +419,7 @@ contract LiquidityMiningAuction {
             emit AuctionStarted(1, first.startAt, first.expiresAt);
         } else if (paused && !isPaused) {
             pausedAt = block.timestamp;
+            pauseLog.push(PauseStart(uint64(block.timestamp), uint192(totalPausedTime)));
         } else if (!paused && isPaused && pausedAt != 0) {
             uint256 id = currentAuctionId;
             Auction storage a = auctions[id];
