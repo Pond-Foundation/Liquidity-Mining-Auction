@@ -14,9 +14,18 @@ interface IWarpBridgeStatus { function bridged(uint256 auctionId) external view 
 
 /// @notice Round-bound English auction. Winning PNDC goes to an immutable warp sink contract
 /// (WarpRouter); that transfer is not evidence of wrapper minting or cross-chain delivery.
+/// @dev Rounds follow Pond spawn rounds (owner ruling 2026-12-27): the round keeper opens a round
+/// when a spawn round opens and closes it when the spawn round ends. There is no maximum round
+/// length. While a round is open its end is unset (OPEN_ENDED) and every bidder can exit at any
+/// time, so a keeper that stops calling can never trap a bid. closeRound starts a short closing
+/// window: no exits, and a late bid extends the end (capped).
 contract LiquidityMiningAuction {
-    uint256 public constant VERSION = 3;
-    uint256 public constant AUCTION_DURATION = 7 days;
+    uint256 public constant VERSION = 4;
+    /// @notice expiresAt of an open round the keeper has not closed yet.
+    uint256 public constant OPEN_ENDED = type(uint256).max;
+    /// @notice closeRound sets the end this far ahead: the closing window. Equals EXIT_LOCK_WINDOW,
+    /// so exits lock the moment a round starts closing.
+    uint256 public constant CLOSING_WINDOW = 5 minutes;
     uint256 public constant MIN_BID = 1_000_000_000_000 ether;
     uint256 public constant ONE_BILLION = 1_000_000_000 ether;
     /// @notice Active bidders per round. When full, a new bidder must outbid the smallest active
@@ -24,12 +33,13 @@ contract LiquidityMiningAuction {
     uint256 public constant MAX_PARTICIPANTS = 256;
     uint256 public constant OWNERSHIP_DELAY = 2 days;
     /// @notice A bid placed this close to the end pushes the end to `now + SOFT_CLOSE_WINDOW`.
-    uint256 public constant SOFT_CLOSE_WINDOW = 15 minutes;
-    /// @notice Total soft-close extension can never exceed this past the scheduled end.
-    uint256 public constant MAX_EXTENSION = 24 hours;
+    /// Sized for a ~69-minute spawn round (was 15 minutes for 7-day rounds).
+    uint256 public constant SOFT_CLOSE_WINDOW = 2 minutes;
+    /// @notice Total soft-close extension can never exceed this past the closing end.
+    uint256 public constant MAX_EXTENSION = 10 minutes;
     /// @notice Exits are blocked once the round is this close to its (current) end. Must exceed
-    /// SOFT_CLOSE_WINDOW so an extension can never reopen the exit door.
-    uint256 public constant EXIT_LOCK_WINDOW = 1 hours;
+    /// SOFT_CLOSE_WINDOW so an extension can never reopen the exit door. Was 1 hour.
+    uint256 public constant EXIT_LOCK_WINDOW = 5 minutes;
     /// @notice After finalize, the winning PNDC must reach the warp sink within this period;
     /// afterwards only the winner can reclaim it.
     uint256 public constant WARP_GRACE_PERIOD = 14 days;
@@ -61,6 +71,8 @@ contract LiquidityMiningAuction {
     /// @notice Every round's `warpDeposit` must equal this contract (the WarpRouter).
     address public immutable warpSink;
     address public owner;
+    /// @notice Opens and closes rounds (the hub's Ethereum key). Set by the owner; can do nothing else.
+    address public roundKeeper;
     address public pendingOwner;
     uint256 public ownershipReadyAt;
     Terms public nextTerms;
@@ -101,6 +113,8 @@ contract LiquidityMiningAuction {
     mapping(address => uint256) public refunds;
 
     event AuctionStarted(uint256 indexed auctionId, uint256 startAt, uint256 expiresAt);
+    event RoundClosing(uint256 indexed auctionId, uint256 expiresAt, uint256 hardCloseAt);
+    event RoundKeeperSet(address indexed previousKeeper, address indexed newKeeper);
     event TermsScheduled(address warpDeposit, address protocolFeeRecipient, uint16 winnerShareBps, bytes32 policyHash);
     event TermsActivated(uint256 indexed auctionId, address warpDeposit, address protocolFeeRecipient, uint16 winnerShareBps, bytes32 policyHash);
     event Deposited(uint256 indexed auctionId, address indexed participant, uint256 amount, uint256 total);
@@ -120,6 +134,7 @@ contract LiquidityMiningAuction {
     event RefundWithdrawn(address indexed bidder, uint256 amount);
 
     modifier onlyOwner() { require(msg.sender == owner, "not owner"); _; }
+    modifier onlyRoundKeeper() { require(msg.sender == roundKeeper && msg.sender != address(0), "not round keeper"); _; }
     modifier nonReentrant() { require(entered == 0, "reentrant"); entered = 1; _; entered = 0; }
     modifier notPaused() { require(!isPaused, "paused"); _; }
 
@@ -135,24 +150,46 @@ contract LiquidityMiningAuction {
         owner = initialOwner;
         nextTerms = terms;
         isPaused = true;
-        _startNewAuction();
     }
     function _validateTerms(Terms memory terms) internal view {
         require(terms.warpDeposit == warpSink && terms.warpDeposit != address(this), "invalid warp deposit");
         require(terms.protocolFeeRecipient != address(0) && terms.protocolFeeRecipient != address(this), "invalid fee recipient");
         require(terms.winnerShareBps <= 10_000 && terms.policyHash != bytes32(0), "invalid policy");
     }
-    function _startNewAuction() internal {
-        uint256 id = ++currentAuctionId;
-        auctions[id] = Auction(block.timestamp, block.timestamp + AUCTION_DURATION, false, address(0), 0, false);
-        hardCloseAt[id] = block.timestamp + AUCTION_DURATION + MAX_EXTENSION;
+    /// @notice A spawn round opened: start the next auction round, open-ended. Only after launch,
+    /// while running, and once the previous round is finalized (rounds never overlap).
+    function openRound() external onlyRoundKeeper notPaused {
+        require(hasLaunched, "not launched");
+        uint256 prev = currentAuctionId;
+        require(prev == 0 || auctions[prev].finalized, "round in progress");
+        uint256 id = prev + 1;
+        currentAuctionId = id;
+        auctions[id] = Auction(block.timestamp, OPEN_ENDED, false, address(0), 0, false);
+        hardCloseAt[id] = OPEN_ENDED;
         auctionTerms[id] = nextTerms;
-        emit AuctionStarted(id, block.timestamp, block.timestamp + AUCTION_DURATION);
+        emit AuctionStarted(id, block.timestamp, OPEN_ENDED);
         emit TermsActivated(id, nextTerms.warpDeposit, nextTerms.protocolFeeRecipient, nextTerms.winnerShareBps, nextTerms.policyHash);
+    }
+    /// @notice The spawn round is ending: the round ends CLOSING_WINDOW from now (exits lock at
+    /// once; late bids extend it by SOFT_CLOSE_WINDOW, at most MAX_EXTENSION past that end).
+    /// Once per round; finalize is permissionless after the end.
+    function closeRound(uint256 expectedAuctionId) external onlyRoundKeeper notPaused {
+        require(expectedAuctionId == currentAuctionId && expectedAuctionId != 0, "wrong auction");
+        Auction storage a = auctions[expectedAuctionId];
+        require(!a.finalized && a.expiresAt == OPEN_ENDED, "not open");
+        a.expiresAt = block.timestamp + CLOSING_WINDOW;
+        hardCloseAt[expectedAuctionId] = a.expiresAt + MAX_EXTENSION;
+        emit RoundClosing(expectedAuctionId, a.expiresAt, hardCloseAt[expectedAuctionId]);
+    }
+    function setRoundKeeper(address keeper) external onlyOwner {
+        require(keeper != address(0) && keeper != owner, "invalid keeper");
+        emit RoundKeeperSet(roundKeeper, keeper);
+        roundKeeper = keeper;
     }
     /// @notice Never accept a delayed transaction into a different round.
     function deposit(uint256 auctionId, uint256 amount, uint256 deadline) external notPaused nonReentrant {
-        require(auctionId == currentAuctionId, "wrong auction");
+        require(auctionId == currentAuctionId && auctionId != 0, "wrong auction");
+        require(!auctions[auctionId].finalized, "auction ended");
         require(block.timestamp <= deadline && block.timestamp < auctions[auctionId].expiresAt, "auction ended");
         amount -= amount % ONE_BILLION;
         require(amount > 0, "amount zero");
@@ -223,7 +260,7 @@ contract LiquidityMiningAuction {
     /// @dev Any bid inside the soft-close window extends the end, capped at hardCloseAt.
     function _softClose(uint256 id) internal {
         Auction storage a = auctions[id];
-        if (a.expiresAt - block.timestamp >= SOFT_CLOSE_WINDOW) return;
+        if (a.expiresAt == OPEN_ENDED || a.expiresAt - block.timestamp >= SOFT_CLOSE_WINDOW) return;
         uint256 extended = block.timestamp + SOFT_CLOSE_WINDOW;
         uint256 cap = hardCloseAt[id];
         if (extended > cap) extended = cap;
@@ -258,7 +295,7 @@ contract LiquidityMiningAuction {
     function finalize(uint256 expectedAuctionId) external nonReentrant {
         require(hasLaunched, "not launched");
         require(!isPaused || block.timestamp >= pausedAt + PAUSE_SETTLEMENT_DELAY, "paused");
-        require(expectedAuctionId == currentAuctionId, "wrong auction");
+        require(expectedAuctionId == currentAuctionId && expectedAuctionId != 0, "wrong auction");
         Auction storage a = auctions[expectedAuctionId];
         require(block.timestamp >= a.expiresAt, "not ended");
         require(!a.finalized, "already finalized");
@@ -275,7 +312,7 @@ contract LiquidityMiningAuction {
         pausedClockAtFinalize[expectedAuctionId] = pausedClock();
         pauseLogAtFinalize[expectedAuctionId] = pauseLog.length;
         emit AuctionFinalized(expectedAuctionId, a.winner, a.winningBid);
-        _startNewAuction();
+        // The next round opens when the next spawn round does (openRound).
     }
     /// @notice Total paused seconds since launch, including the current pause.
     function pausedClock() public view returns (uint256) {
@@ -400,8 +437,12 @@ contract LiquidityMiningAuction {
         amounts = new uint256[](addrs.length);
         for (uint256 i; i < addrs.length; ++i) amounts[i] = positions[id][addrs[i]].amount;
     }
+    /// @notice OPEN_ENDED while the current round is open and not closing; 0 when there is none.
     function timeRemaining() external view returns (uint256) {
-        uint256 end = auctions[currentAuctionId].expiresAt;
+        uint256 id = currentAuctionId;
+        if (id == 0 || auctions[id].finalized) return 0;
+        uint256 end = auctions[id].expiresAt;
+        if (end == OPEN_ENDED) return OPEN_ENDED;
         return block.timestamp < end ? end - block.timestamp : 0;
     }
     function scheduleTerms(Terms calldata terms) external onlyOwner {
@@ -411,12 +452,8 @@ contract LiquidityMiningAuction {
     }
     function setPaused(bool paused) external onlyOwner {
         if (!paused && !hasLaunched) {
+            // Launch: the first round opens with the next spawn round (openRound).
             hasLaunched = true;
-            Auction storage first = auctions[1];
-            first.startAt = block.timestamp;
-            first.expiresAt = block.timestamp + AUCTION_DURATION;
-            hardCloseAt[1] = first.expiresAt + MAX_EXTENSION;
-            emit AuctionStarted(1, first.startAt, first.expiresAt);
         } else if (paused && !isPaused) {
             pausedAt = block.timestamp;
             pauseLog.push(PauseStart(uint64(block.timestamp), uint192(totalPausedTime)));
@@ -426,7 +463,8 @@ contract LiquidityMiningAuction {
             // Only the part of the pause that overlapped this round (it may have started mid-pause).
             uint256 from = pausedAt > a.startAt ? pausedAt : a.startAt;
             uint256 lost = block.timestamp > from ? block.timestamp - from : 0;
-            if (lost > 0 && !a.finalized) {
+            // An open-ended round needs no credit: it has no end yet (and must stay OPEN_ENDED).
+            if (lost > 0 && id != 0 && !a.finalized && a.expiresAt != OPEN_ENDED) {
                 a.expiresAt += lost;
                 hardCloseAt[id] += lost;
                 emit AuctionExtended(id, a.expiresAt);

@@ -1,20 +1,32 @@
 # Warped: English V2 liquidity auction
 
-A recurring seven-day English auction escrows PNDC. The highest standing bid at expiry wins a round-pinned fee entitlement. The winning PNDC is released to the on-chain `WarpRouter`, which wraps it into wPOND and sends it through deBridgeGate to a dedicated Solana receiver. No EOA ever holds the PNDC. The receiver can only be rotated by the multisig behind a 7-day public timelock. Losing bidders recover their PNDC. This is a new deployment; the legacy Dutch address is not compatible with this ABI.
+An English auction escrows PNDC, one round per Pond spawn round. The highest standing bid when the round ends wins a round-pinned fee entitlement. The winning PNDC is released to the on-chain `WarpRouter`, which wraps it into wPOND and sends it through deBridgeGate to a dedicated Solana receiver. No EOA ever holds the PNDC. The receiver can only be rotated by the multisig behind a 7-day public timelock. Losing bidders recover their PNDC. This is a new deployment; the legacy Dutch address is not compatible with this ABI.
 
-The contract deploys paused and is owned by a multisig from construction. The owner's first launch starts a full seven-day window. First bids require one trillion PNDC; top-ups are whole billions. Ties favor the bidder who first reached that total. A finalized winner cannot refund the winning stake, except through the grace-period escape below.
+The contract deploys paused and is owned by a multisig from construction. The owner's first unpause launches it but opens no round.
+
+### Rounds follow spawn rounds (VERSION 4, owner ruling 2026-12-27)
+
+- The multisig sets a **round keeper** (`setRoundKeeper`): the hub's Ethereum key. It cannot be zero or the owner.
+- When a spawn round opens, the keeper calls `openRound()`. The round has no end yet (`expiresAt` = `OPEN_ENDED`). Bids go in and every bidder can exit at any time.
+- When the spawn round ends, the keeper calls `closeRound(id)`. The round now ends 5 minutes later (`CLOSING_WINDOW`). Exits lock at once. A bid in the last 2 minutes pushes the end to `now + 2 min`, never past 10 minutes after the closing end.
+- After the end, anyone calls `finalize`. The next round waits for the next `openRound`. Rounds never overlap.
+- There is no maximum round length. The keeper chooses when a round closes, but it cannot move or hold funds. If the keeper stops, the round stays open and every bid stays withdrawable.
+
+First bids require one trillion PNDC; top-ups are whole billions. Ties favor the bidder who first reached that total. A finalized winner cannot refund the winning stake, except through the grace-period escape below.
 
 ### Anti-snipe and escape constants
 
 | Constant | Value | Rule |
 | --- | --- | --- |
 | `MAX_PARTICIPANTS` | 256 | When full, a new bid must beat the smallest active bid; that bid is evicted to a pull refund (ties evict the latest) |
-| `SOFT_CLOSE_WINDOW` | 15 minutes | A bid with less than 15 min left moves the end to `now + 15 min` |
-| `MAX_EXTENSION` | 24 hours | The end never passes `hardCloseAt = scheduled end + 24 h` |
-| `EXIT_LOCK_WINDOW` | 1 hour | No exits in the last hour (always longer than the soft-close window, so an extension never reopens exits) |
+| `OPEN_ENDED` | `type(uint256).max` | `expiresAt` and `hardCloseAt` of an open round the keeper has not closed |
+| `CLOSING_WINDOW` | 5 minutes | `closeRound` sets the end to `now + 5 min` |
+| `SOFT_CLOSE_WINDOW` | 2 minutes | A bid with less than 2 min left moves the end to `now + 2 min` (was 15 min with 7-day rounds) |
+| `MAX_EXTENSION` | 10 minutes | The end never passes `hardCloseAt = closing end + 10 min` (was 24 h) |
+| `EXIT_LOCK_WINDOW` | 5 minutes | No exits in the last 5 minutes, so none in the closing window (was 1 h; always longer than the soft-close window, so an extension never reopens exits) |
 | `WARP_GRACE_PERIOD` | 14 days | `sendToWarp` only works before `warpDeadline(id)` = finalize + 14 days + time paused since (pauses block `sendToWarp`); after that only `reclaimWinningBid` (winner, works while paused) |
 | `MAX_WARP_PAUSE_CREDIT` | 30 days | Cap on the pause credit, so the winner's escape opens no later than 44 days after finalize |
-| Pause clock | — | While paused, `finalize` is blocked and the clock is frozen (exits judged by the time left at the pause). Unpausing adds the paused time to the live round's `expiresAt` and `hardCloseAt` |
+| Pause clock | — | While paused, `finalize`, `openRound` and `closeRound` are blocked and the clock is frozen (exits judged by the time left at the pause). Unpausing adds the paused time to a closing round's `expiresAt` and `hardCloseAt`; an open round stays `OPEN_ENDED` |
 | `PAUSE_SETTLEMENT_DELAY` | 30 days | If a pause lasts this long, `finalize` reopens so escrow can never be frozen by the owner |
 | `WarpRouter.RECEIVER_TIMELOCK` | 7 days | A proposed receiver only applies to bridges executed after the timelock |
 | `WarpRouter.executionFeeCapBps()` | 0 at deploy | Owner-set cap on the wPOND paid to deBridge claimers. While it is 0, `bridgeWithExecutionFee` is disabled. Raising it takes 7 days, lowering it is immediate, and it can never exceed `MAX_EXECUTION_FEE_BPS` = 50 (0.5 %) |
@@ -22,10 +34,13 @@ The contract deploys paused and is owned by a multisig from construction. The ow
 
 | Function | Access and effect |
 | --- | --- |
+| `setRoundKeeper(keeper)` | Owner; sets or rotates the round keeper (not zero, not the owner) |
+| `openRound()` | Round keeper, while running, after launch, once the previous round is finalized: opens the next round, open-ended |
+| `closeRound(expectedId)` | Round keeper, while running, once per round: the round ends in `CLOSING_WINDOW` |
 | `deposit(id, amount, deadline)` | Bidder; binds the intended round and expiry |
-| `exit()` / `exitAuction(id)` | Bidder refund before expiry or after losing settlement |
+| `exit()` / `exitAuction(id)` | Bidder refund while the round is open, before the closing window, or after losing settlement |
 | `withdrawRefund()` | Pull the PNDC of bids evicted from a full round (any time, also while paused) |
-| `finalize(expectedId)` | Permissionless settlement of a launched expired round |
+| `finalize(expectedId)` | Permissionless settlement of a closed round after its end; it does not open the next round |
 | `sendToWarp(id)` | Permissionless, within the grace period: exact PNDC transfer to the router + `notifyWarp` |
 | `reclaimWinningBid(id)` | Winner only, after the grace period, if never sent; the round can never be funded with fees |
 | `router.bridge(id)` | Permissionless, payable `quoteFee()`: PNDC → wPOND → deBridgeGate → Solana receiver; excess ETH refunded; the receiver must claim on Solana |
@@ -72,14 +87,15 @@ Addresses depend on the deployer nonce; the real deployment will differ.
 
 ### Full-round gas (256 slots, `test/FullRoundGas.t.sol`)
 
-A round filled to `MAX_PARTICIPANTS` = 256, with the smallest bid in the last slot so the eviction scan reads every slot (the worst case), then finalize over all 256 participants. Unit test (mock tokens, local EVM), measured 2026-12-21 on wonder-mbp:
+A round filled to `MAX_PARTICIPANTS` = 256, with the smallest bid in the last slot so the eviction scan reads every slot (the worst case), then finalize over all 256 participants. Unit test (mock tokens, local EVM), VERSION 4, measured 2026-12-27 on wonder-mbp:
 
 | Call | Gas | Asserted ceiling |
 | --- | --- | --- |
-| Outbidding deposit that evicts the smallest of 256 | 2,152,752 | < 2,600,000 (the hub's `FULL_ROUND_BID_GAS_LIMIT`) |
-| `finalize` with 256 participants | 2,139,265 | < 2,600,000 |
+| Outbidding deposit that evicts the smallest of 256 (open round) | 2,154,923 | < 2,600,000 (the hub's `FULL_ROUND_BID_GAS_LIMIT`) |
+| Same, in the closing window with a soft-close extension | 2,161,882 | < 2,600,000 |
+| `finalize` with 256 participants | 1,984,953 | < 2,600,000 |
 
-Both stay far below the 30M block gas limit. The mainnet-fork figure above (full-round eviction deposit 2,150,744) agrees.
+All stay far below the 30M block gas limit. The mainnet-fork figure above (full-round eviction deposit 2,150,744, VERSION 3) agrees.
 
 See [INTEGRATION.md](INTEGRATION.md) for paused deployment and custody cutover, and Pond's `docs/auction-warp-integration.md` for the full admin/API/worker runbook. The UI is `/mining/bid`; admin controls are under `/ez/deepliquidity`.
 

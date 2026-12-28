@@ -16,9 +16,10 @@ contract AuctionTest is Test {
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
     address internal carol = makeAddr("carol");
+    /// @dev The hub's Ethereum key: opens a round on spawn open, closes it on spawn end.
+    address internal keeper = makeAddr("keeper");
 
     uint256 internal constant ONE_T = 1_000_000_000_000 ether; // 1e30
-    uint256 internal constant DURATION = 7 days;
 
     event Deposited(uint256 indexed auctionId, address indexed participant, uint256 amount, uint256 total);
     event AuctionFinalized(uint256 indexed auctionId, address indexed winner, uint256 winningBid);
@@ -28,7 +29,7 @@ contract AuctionTest is Test {
         pndc = new MockERC20("Pond Coin", "PNDC");
         fee = new MockERC20("Fee Reward", "FEE");
         auction = new LiquidityMiningAuction(address(pndc), address(fee), _terms(warp), address(this));
-        auction.setPaused(false);
+        _launch(auction);
         _fund(alice, 5 * ONE_T);
         _fund(bob, 5 * ONE_T);
         _fund(carol, 5 * ONE_T);
@@ -42,11 +43,16 @@ contract AuctionTest is Test {
 
     /* ------------------------------------------------------------ unit */
 
-    function test_startsWithSevenDayWindow() public view {
+    function test_openRoundIsOpenEnded() public view {
+        assertEq(auction.VERSION(), 4);
         assertEq(auction.currentAuctionId(), 1);
         LiquidityMiningAuction.Auction memory a = auction.getAuction(1);
-        assertEq(a.expiresAt - a.startAt, DURATION);
+        assertEq(a.startAt, block.timestamp);
+        assertEq(a.expiresAt, auction.OPEN_ENDED());
+        assertEq(auction.hardCloseAt(1), auction.OPEN_ENDED());
+        assertEq(auction.timeRemaining(), auction.OPEN_ENDED());
         assertEq(auction.MIN_BID(), ONE_T);
+        assertEq(auction.roundKeeper(), keeper);
     }
 
     function test_rejectsBelowMinimum() public {
@@ -79,7 +85,7 @@ contract AuctionTest is Test {
         _deposit(bob, 3 * ONE_T); // highest
         _deposit(carol, 2 * ONE_T);
 
-        vm.warp(block.timestamp + DURATION + 1);
+        _endRound(auction, 1);
         vm.expectEmit(true, true, false, true, address(auction));
         emit AuctionFinalized(1, bob, 3 * ONE_T);
         auction.finalize(1);
@@ -88,7 +94,10 @@ contract AuctionTest is Test {
         assertTrue(a.finalized);
         assertEq(a.winner, bob);
         assertEq(a.winningBid, 3 * ONE_T);
-        assertEq(auction.currentAuctionId(), 2); // next auction opened
+        assertEq(auction.currentAuctionId(), 1); // the next round waits for the next spawn round
+        assertEq(auction.timeRemaining(), 0);
+        _open(auction);
+        assertEq(auction.currentAuctionId(), 2);
     }
 
     function test_exitRefundsAndRemovesParticipant() public {
@@ -109,7 +118,7 @@ contract AuctionTest is Test {
     }
 
     function test_blocksDepositAfterExpiry() public {
-        vm.warp(block.timestamp + DURATION + 1);
+        _endRound(auction, 1);
         vm.prank(alice);
         vm.expectRevert("auction ended");
         auction.deposit(1, ONE_T, block.timestamp + 300);
@@ -118,7 +127,7 @@ contract AuctionTest is Test {
     function test_loserExitsWinnerLocked() public {
         _deposit(alice, ONE_T); // loser
         _deposit(bob, 3 * ONE_T); // winner
-        vm.warp(block.timestamp + DURATION + 1);
+        _endRound(auction, 1);
         auction.finalize(1);
 
         uint256 before = pndc.balanceOf(alice);
@@ -134,7 +143,7 @@ contract AuctionTest is Test {
     function test_sendToWarpOnce() public {
         _deposit(alice, ONE_T);
         _deposit(bob, 3 * ONE_T);
-        vm.warp(block.timestamp + DURATION + 1);
+        _endRound(auction, 1);
         auction.finalize(1);
 
         uint256 before = pndc.balanceOf(warp);
@@ -150,7 +159,7 @@ contract AuctionTest is Test {
     function test_feeRewardShare_winnerClaims() public {
         _deposit(alice, ONE_T);
         _deposit(bob, 3 * ONE_T); // winner
-        vm.warp(block.timestamp + DURATION + 1);
+        _endRound(auction, 1);
         auction.finalize(1);
         auction.sendToWarp(1); // fees are only funded for a bridged lot
 
@@ -216,7 +225,7 @@ contract AuctionTest is Test {
     function test_reentrancyGuardBlocksExitReenter() public {
         ReentrantToken evil = new ReentrantToken();
         LiquidityMiningAuction a2 = new LiquidityMiningAuction(address(evil), address(fee), _terms(warp), address(this));
-        a2.setPaused(false);
+        _launch(a2);
         evil.mint(alice, 3 * ONE_T);
         vm.prank(alice);
         evil.approve(address(a2), type(uint256).max);
@@ -282,6 +291,26 @@ contract AuctionTest is Test {
     }
 
     /* -------------------------------------------------------- helpers */
+
+    /// @dev Launch (unpause) with the keeper set, and open round 1 as the first spawn round does.
+    function _launch(LiquidityMiningAuction a) internal {
+        a.setRoundKeeper(keeper);
+        a.setPaused(false);
+        _open(a);
+    }
+    function _open(LiquidityMiningAuction a) internal {
+        vm.prank(keeper);
+        a.openRound();
+    }
+    function _close(LiquidityMiningAuction a, uint256 id) internal {
+        vm.prank(keeper);
+        a.closeRound(id);
+    }
+    /// @dev The spawn round ended: close, then move to the end of the closing window.
+    function _endRound(LiquidityMiningAuction a, uint256 id) internal {
+        _close(a, id);
+        vm.warp(a.getAuction(id).expiresAt);
+    }
 
     function _deposit(address who, uint256 amt) internal {
         vm.prank(who);

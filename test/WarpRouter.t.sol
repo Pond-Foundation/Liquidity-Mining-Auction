@@ -15,6 +15,7 @@ contract WarpRouterTest is Test {
     WarpRouter internal router; LiquidityMiningAuction internal auction;
     address internal alice = makeAddr("alice"); address internal bob = makeAddr("bob");
     address internal multisig = makeAddr("multisig");
+    address internal keeper = makeAddr("keeper");
 
     event Bridged(uint256 indexed auctionId, uint256 pndcIn, uint256 wpondOut, bytes32 indexed submissionId, bytes32 solanaReceiver);
 
@@ -27,15 +28,25 @@ contract WarpRouterTest is Test {
             LiquidityMiningAuction.Terms(address(router), multisig, 10000, keccak256("p")), multisig);
         assertEq(address(auction), predicted);
         wrapper.setSolver(address(router), true);
+        vm.prank(multisig); auction.setRoundKeeper(keeper);
         vm.prank(multisig); auction.setPaused(false);
         vm.deal(alice, 1 ether); vm.deal(bob, 1 ether);
     }
 
-    function _win(address who, uint256 amt) internal returns (uint256 id) {
+    /// Open the next round (a spawn round) when none is live.
+    function _live() internal returns (uint256 id) {
         id = auction.currentAuctionId();
+        if (id == 0 || auction.getAuction(id).finalized) { vm.prank(keeper); auction.openRound(); id = auction.currentAuctionId(); }
+    }
+    function _settle(uint256 id) internal {
+        vm.prank(keeper); auction.closeRound(id);
+        vm.warp(auction.getAuction(id).expiresAt); auction.finalize(id);
+    }
+    function _win(address who, uint256 amt) internal returns (uint256 id) {
+        id = _live();
         pndc.mint(who, amt);
         vm.startPrank(who); pndc.approve(address(auction), amt); auction.deposit(id, amt, block.timestamp + 300); vm.stopPrank();
-        vm.warp(auction.getAuction(id).expiresAt); auction.finalize(id);
+        _settle(id);
     }
 
     function test_interfaceAndConfig() public view {
@@ -181,9 +192,12 @@ contract WarpRouterTest is Test {
 
     /* ------------------------------------------------ execution fee */
 
-    /// Proposes a raise at round start; _win's 7-day warp to expiry passes the timelock.
+    /// Proposes a raise and waits out its 7-day timelock (rounds now follow ~69-minute spawn
+    /// rounds, so a round no longer spans the timelock).
     function _enableFeeCap(uint256 bps) internal {
         vm.prank(multisig); router.setExecutionFeeCap(bps);
+        vm.warp(block.timestamp + 7 days);
+        assertEq(router.executionFeeCapBps(), bps);
     }
 
     function test_executionFeeDisabledByDefault() public {
@@ -275,7 +289,7 @@ contract WarpRouterTest is Test {
 
     function test_rotationTimelockAndEvents() public {
         uint256 id = _win(alice, ONE_T); auction.sendToWarp(id);
-        uint256 id2 = auction.currentAuctionId();
+        uint256 id2 = _live();
         pndc.mint(bob, ONE_T);
         vm.startPrank(bob); pndc.approve(address(auction), ONE_T); auction.deposit(id2, ONE_T, block.timestamp + 300); vm.stopPrank();
         vm.prank(alice); vm.expectRevert("not owner"); router.proposeReceiver(RECEIVER_2);
@@ -300,7 +314,7 @@ contract WarpRouterTest is Test {
 
         vm.warp(router.pendingReceiverActivatesAt());
         assertEq(router.solanaReceiver(), RECEIVER_2);
-        vm.warp(auction.getAuction(id2).expiresAt); auction.finalize(id2); auction.sendToWarp(id2);
+        _settle(id2); auction.sendToWarp(id2);
         vm.expectEmit(true, true, false, false, address(router));
         emit ReceiverRotated(RECEIVER, RECEIVER_2);
         vm.expectEmit(true, false, true, true, address(router));

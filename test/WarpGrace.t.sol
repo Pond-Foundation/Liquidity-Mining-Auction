@@ -9,7 +9,7 @@ import {MockWarpSink} from "../contracts/mocks/MockWarpSink.sol";
 contract WarpGraceTest is AuctionTest {
     function _settle(address w, uint256 amt) internal returns (uint256 fin) {
         _deposit(w, amt);
-        vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
+        _endRound(auction, 1); auction.finalize(1);
         fin = block.timestamp;
     }
 
@@ -110,7 +110,7 @@ contract WarpGraceTest is AuctionTest {
         auction.setPaused(true);
         vm.warp(block.timestamp + 3 days);
         auction.setPaused(false); // round clock credited instead
-        vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
+        _endRound(auction, 1); auction.finalize(1);
         assertEq(auction.warpDeadline(1), block.timestamp + 14 days);
     }
 
@@ -148,6 +148,7 @@ contract WarpGraceHandler is Test {
     LiquidityMiningAuction public auction;
     MockERC20 public pndc;
     address public bidder = makeAddr("graceBidder");
+    address public keeper = makeAddr("graceKeeper");
     uint256 constant ONE_T = 1_000_000_000_000 ether;
     uint256[] public finalizedIds;
     uint256 public ghostEscrowed;
@@ -156,7 +157,9 @@ contract WarpGraceHandler is Test {
         pndc = p;
         auction = new LiquidityMiningAuction(address(p), address(feeTok),
             LiquidityMiningAuction.Terms(sink, address(this), 10000, keccak256("p")), address(this));
+        auction.setRoundKeeper(keeper);
         auction.setPaused(false);
+        vm.prank(keeper); auction.openRound();
         vm.prank(bidder); pndc.approve(address(auction), type(uint256).max);
     }
     function finalizedCount() external view returns (uint256) { return finalizedIds.length; }
@@ -174,6 +177,9 @@ contract WarpGraceHandler is Test {
         try auction.finalize(id) { if (auction.getAuction(id).winner != address(0)) finalizedIds.push(id); } catch {}
     }
     function pause(bool on) external { auction.setPaused(on); }
+    /// Spawn rounds open and close at random (the keeper's calls).
+    function open() external { vm.prank(keeper); try auction.openRound() {} catch {} }
+    function close() external { uint256 id = auction.currentAuctionId(); vm.prank(keeper); try auction.closeRound(id) {} catch {} }
     function warpTime(uint256 secs) external { vm.warp(block.timestamp + (secs % 20 days)); }
     function send(uint256 k) external {
         if (finalizedIds.length == 0) return;

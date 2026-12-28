@@ -24,7 +24,7 @@ contract EvictionTest is AuctionTest {
     function setUp() public override {
         super.setUp();
         small = new SmallCapAuction(address(pndc), address(fee), _terms(warp), address(this));
-        small.setPaused(false);
+        _launch(small);
         address[5] memory who = [alice, bob, carol, dave, erin];
         for (uint256 i; i < who.length; ++i) {
             pndc.mint(who[i], 10 * ONE_T);
@@ -67,7 +67,7 @@ contract EvictionTest is AuctionTest {
         _bid(carol, ONE_T + 2 * B); // evicts bob (now the smallest)
         assertEq(small.refunds(bob), ONE_T);
         assertEq(small.getPosition(1, carol), ONE_T + 2 * B);
-        vm.warp(small.getAuction(1).expiresAt); small.finalize(1);
+        _endRound(small, 1); small.finalize(1);
         assertEq(small.getAuction(1).winner, alice);
     }
 
@@ -76,7 +76,7 @@ contract EvictionTest is AuctionTest {
         _bid(dave, ONE_T + B); _bid(erin, ONE_T + 2 * B);
         assertEq(small.getPosition(1, alice), ONE_T); // bob and carol went first
         assertEq(small.refunds(carol), ONE_T); assertEq(small.refunds(bob), ONE_T);
-        vm.warp(small.getAuction(1).expiresAt); small.finalize(1);
+        _endRound(small, 1); small.finalize(1);
         assertEq(small.getAuction(1).winner, erin);
     }
 
@@ -90,10 +90,11 @@ contract EvictionTest is AuctionTest {
 
     function test_evictionInsideExitLockKeepsSoftCloseAndLock() public {
         _fill();
+        _close(small, 1);
         uint256 end = small.getAuction(1).expiresAt;
-        vm.warp(end - 5 minutes);
+        vm.warp(end - 1 minutes);
         _bid(dave, ONE_T + B); // evicts carol and extends the end
-        assertEq(small.getAuction(1).expiresAt, block.timestamp + 15 minutes);
+        assertEq(small.getAuction(1).expiresAt, block.timestamp + 2 minutes);
         vm.prank(dave); vm.expectRevert("exit locked"); small.exit();
         vm.prank(carol); small.withdrawRefund(); // evicted funds are never locked
         assertEq(small.refunds(carol), 0);
@@ -132,7 +133,7 @@ contract EvictionTest is AuctionTest {
         assertLt(used, 2_500_000); // one bounded pass over 256 slots (~2.15M measured)
         assertEq(auction.participantCount(1), cap);
         assertEq(auction.refunds(address(uint160(0xB000 + cap - 1))), ONE_T); // latest squatter evicted
-        vm.warp(auction.getAuction(1).expiresAt);
+        _endRound(auction, 1);
         uint256 g1 = gasleft(); auction.finalize(1);
         assertLt(g1 - gasleft(), 5_000_000);
         assertEq(auction.getAuction(1).winner, alice);
@@ -194,7 +195,10 @@ contract EvictionHandler is Test {
         vm.prank(who);
         try auction.withdrawRefund() { ghostEscrowed -= r; } catch {}
     }
-    function warpTime(uint256 secs) external { vm.warp(block.timestamp + (secs % 2 days)); }
+    function warpTime(uint256 secs) external { vm.warp(block.timestamp + (secs % 2 hours)); }
+    /// The handler is the round keeper: spawn rounds open and close at random.
+    function open() external { try auction.openRound() {} catch {} }
+    function close() external { try auction.closeRound(auction.currentAuctionId()) {} catch {} }
     function settle() external {
         uint256 id = auction.currentAuctionId();
         if (block.timestamp < auction.getAuction(id).expiresAt) return;
@@ -214,6 +218,8 @@ contract EvictionInvariantTest is Test {
             LiquidityMiningAuction.Terms(address(new MockWarpSink()), address(this), 10000, keccak256("p")), address(this));
         auction.setPaused(false);
         handler = new EvictionHandler(auction, pndc);
+        auction.setRoundKeeper(address(handler));
+        handler.open();
         targetContract(address(handler));
     }
 

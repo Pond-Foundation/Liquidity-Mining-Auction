@@ -9,8 +9,9 @@ import {AuctionTest} from "./LiquidityMiningAuction.t.sol";
 /// gas limit and the hub's bid gas limit. Numbers are recorded in README.md.
 contract FullRoundGasTest is AuctionTest {
     uint256 internal constant N = 256;
-    /// Ceilings. Measured (README "Full-round gas"): eviction deposit 2,152,752,
-    /// finalize 2,139,265. The eviction ceiling is the hub's FULL_ROUND_BID_GAS_LIMIT
+    /// Ceilings. Measured on v4 (README "Full-round gas"): eviction deposit 2,154,923,
+    /// eviction deposit in the closing window (with the soft-close write) 2,161,882,
+    /// finalize 1,984,953. The eviction ceiling is the hub's FULL_ROUND_BID_GAS_LIMIT
     /// (solana-vrf-avs api/auction/model.ts, the gas Pond asks wallets for on a
     /// full round); finalize gets the same ~20% headroom.
     uint256 internal constant EVICTION_DEPOSIT_GAS_CEILING = 2_600_000;
@@ -48,12 +49,28 @@ contract FullRoundGasTest is AuctionTest {
         emit log_named_uint("full-round eviction deposit gas (256 slots)", evictGas);
         assertLt(evictGas, EVICTION_DEPOSIT_GAS_CEILING, "eviction deposit gas");
 
-        vm.warp(auction.getAuction(1).expiresAt);
+        _endRound(auction, 1);
         uint256 g1 = gasleft();
         auction.finalize(1);
         uint256 finalizeGas = g1 - gasleft();
         assertEq(auction.getAuction(1).winner, newcomer);
         emit log_named_uint("finalize gas (256 participants)", finalizeGas);
         assertLt(finalizeGas, FINALIZE_GAS_CEILING, "finalize gas");
+    }
+
+    /// Worst case in the closing window: the eviction scan plus a soft-close extension write.
+    function test_fullRound256_evictionWhileClosingGas() public {
+        _fill();
+        _close(auction, 1);
+        vm.warp(auction.getAuction(1).expiresAt - 1);
+        address newcomer = makeAddr("newcomer");
+        _fund(newcomer, 10 * ONE_T);
+        vm.prank(newcomer);
+        uint256 g0 = gasleft();
+        auction.deposit(1, 2 * ONE_T, block.timestamp + 300);
+        uint256 evictGas = g0 - gasleft();
+        assertEq(auction.getAuction(1).expiresAt, block.timestamp + 2 minutes);
+        emit log_named_uint("closing-window eviction deposit gas (256 slots)", evictGas);
+        assertLt(evictGas, EVICTION_DEPOSIT_GAS_CEILING, "closing eviction deposit gas");
     }
 }

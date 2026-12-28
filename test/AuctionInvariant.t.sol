@@ -52,12 +52,18 @@ contract Handler is Test {
         try auction.exit() { ghostEscrowed -= pos; } catch {}
     }
 
+    /// The handler is the round keeper: a spawn round ends (close, settle) and the next opens.
     function roll() external {
         uint256 id = auction.currentAuctionId();
+        try auction.closeRound(id) {} catch {}
         LiquidityMiningAuction.Auction memory a = auction.getAuction(id);
+        if (a.expiresAt == type(uint256).max) return;
         vm.warp(a.expiresAt + 1);
         try auction.finalize(id) { lastFinalizedId = id; } catch {}
+        try auction.openRound() {} catch {}
     }
+
+    function warpTime(uint256 secs) external { vm.warp(block.timestamp + (secs % 2 hours)); }
 
     function warpOut() external {
         if (lastFinalizedId == 0) return;
@@ -79,6 +85,9 @@ contract AuctionInvariantTest is Test {
         auction = new LiquidityMiningAuction(address(pndc), address(feeTok), LiquidityMiningAuction.Terms(address(new MockWarpSink()), address(this), 10000, keccak256("test-policy")), address(this));
         auction.setPaused(false);
         handler = new Handler(auction, pndc);
+        auction.setRoundKeeper(address(handler));
+        vm.prank(address(handler));
+        auction.openRound();
         targetContract(address(handler));
     }
 

@@ -11,6 +11,7 @@ interface IWrapperAdmin { function solver(address) external view returns (bool);
 /// Mainnet fork only: `forge test --match-contract WarpRouterForkTest --fork-url $ETH_RPC_URL`.
 /// Reported as skipped when not forked from chain 1.
 contract WarpRouterForkTest is Test {
+    address internal constant KEEPER = address(0x4B33);
     address constant PNDC = 0x423f4e6138E475D85CF7Ea071AC92097Ed631eea;
     address constant WPOND = 0x4E810aD33733BEF360B12eB59C98c1D5D3A225F8;
     address constant WRAPPER_OWNER = 0xc687f96D50f70E20bd2C038901BF13a6c5E6d78E;
@@ -45,13 +46,17 @@ contract WarpRouterForkTest is Test {
             // Owner (multisig) raises the claimer-fee cap to the 50 bps ceiling; live after 7 days.
             vm.prank(multisig); router.setExecutionFeeCap(50);
             assertEq(router.executionFeeCapBps(), 0);
+            vm.warp(block.timestamp + 7 days); // a ~69-minute round no longer spans the timelock
         }
+        vm.prank(multisig); auction.setRoundKeeper(KEEPER);
         vm.prank(multisig); auction.setPaused(false);
+        vm.prank(KEEPER); auction.openRound();
         deal(PNDC, bidder, LOT);
         vm.startPrank(bidder);
         (ok,) = PNDC.call(abi.encodeWithSignature("approve(address,uint256)", address(auction), LOT)); assertTrue(ok);
         auction.deposit(1, LOT, block.timestamp + 300);
         vm.stopPrank();
+        vm.prank(KEEPER); auction.closeRound(1);
         vm.warp(auction.getAuction(1).expiresAt);
         auction.finalize(1);
         auction.sendToWarp(1);
@@ -62,7 +67,7 @@ contract WarpRouterForkTest is Test {
         uint256 gateBefore = IERC20View(WPOND).balanceOf(GATE);
         address caller = makeAddr("keeper"); vm.deal(caller, 1 ether);
         vm.recordLogs();
-        if (withFee) assertEq(router.executionFeeCapBps(), 50); // timelock passed during the round
+        if (withFee) assertEq(router.executionFeeCapBps(), 50); // timelock passed before the round
         uint256 execFee = withFee ? router.maxExecutionFee(1) : 0;
         bytes memory expectedAuto = withFee
             ? abi.encode(WarpRouter.SubmissionAutoParamsTo(execFee, 0, abi.encodePacked(RECEIVER), ""))

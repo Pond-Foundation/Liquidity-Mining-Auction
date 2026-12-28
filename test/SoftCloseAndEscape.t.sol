@@ -8,41 +8,46 @@ contract SoftCloseAndEscapeTest is AuctionTest {
     function _end() internal view returns (uint256) { return auction.getAuction(1).expiresAt; }
     function _settle(address winner, uint256 amt) internal {
         _deposit(winner, amt);
-        vm.warp(_end()); auction.finalize(1);
+        _endRound(auction, 1); auction.finalize(1);
     }
 
-    /* ------------------------------------------------ soft close */
+    /* ------------------------------------------------ soft close (closing window) */
 
-    function test_constantsAreConsistent() public view {
-        assertEq(auction.SOFT_CLOSE_WINDOW(), 15 minutes);
-        assertEq(auction.MAX_EXTENSION(), 24 hours);
-        assertEq(auction.EXIT_LOCK_WINDOW(), 1 hours);
+    function test_constantsAreConsistent() public {
+        assertEq(auction.SOFT_CLOSE_WINDOW(), 2 minutes);
+        assertEq(auction.MAX_EXTENSION(), 10 minutes);
+        assertEq(auction.EXIT_LOCK_WINDOW(), 5 minutes);
+        assertEq(auction.CLOSING_WINDOW(), 5 minutes);
         assertEq(auction.WARP_GRACE_PERIOD(), 14 days);
         assertGt(auction.EXIT_LOCK_WINDOW(), auction.SOFT_CLOSE_WINDOW());
-        assertEq(auction.hardCloseAt(1), _end() + 24 hours);
+        _close(auction, 1);
+        assertEq(_end(), block.timestamp + 5 minutes);
+        assertEq(auction.hardCloseAt(1), _end() + 10 minutes);
     }
 
     function test_bidBeforeWindowDoesNotExtend() public {
+        _close(auction, 1);
         uint256 end = _end();
-        vm.warp(end - 15 minutes);
+        vm.warp(end - 2 minutes);
         _deposit(alice, ONE_T);
         assertEq(_end(), end);
     }
 
-    function test_lateBidExtendsToFifteenMinutes() public {
-        uint256 end = _end();
-        vm.warp(end - 1);
+    function test_lateBidExtendsToTwoMinutes() public {
+        _close(auction, 1);
+        vm.warp(_end() - 1);
         _deposit(alice, ONE_T);
-        assertEq(_end(), block.timestamp + 15 minutes);
+        assertEq(_end(), block.timestamp + 2 minutes);
         // outbid right before the new end: extends again
         vm.warp(_end() - 10);
         _deposit(bob, 2 * ONE_T);
-        assertEq(_end(), block.timestamp + 15 minutes);
+        assertEq(_end(), block.timestamp + 2 minutes);
         vm.warp(_end()); auction.finalize(1);
         assertEq(auction.getAuction(1).winner, bob);
     }
 
     function test_extensionIsHardCapped() public {
+        _close(auction, 1);
         uint256 cap = auction.hardCloseAt(1);
         address[2] memory who = [alice, bob];
         uint256 i;
@@ -61,17 +66,21 @@ contract SoftCloseAndEscapeTest is AuctionTest {
         auction.finalize(1);
     }
 
-    function test_relaunchResetsHardClose() public {
+    function test_hardCloseIsSetByCloseRound() public {
         LiquidityMiningAuction fresh = new LiquidityMiningAuction(address(pndc), address(fee), _terms(warp), address(this));
         vm.warp(block.timestamp + 3 days);
-        fresh.setPaused(false);
-        assertEq(fresh.hardCloseAt(1), block.timestamp + 7 days + 24 hours);
+        _launch(fresh);
+        assertEq(fresh.hardCloseAt(1), type(uint256).max);
+        vm.warp(block.timestamp + 69 minutes);
+        _close(fresh, 1);
+        assertEq(fresh.hardCloseAt(1), block.timestamp + 5 minutes + 10 minutes);
     }
 
     function testFuzz_softCloseNeverExceedsCapOrShortens(uint256[6] memory offsets) public {
+        _close(auction, 1);
         for (uint256 k; k < offsets.length; ++k) {
             uint256 end = _end();
-            uint256 back = bound(offsets[k], 1, 2 hours);
+            uint256 back = bound(offsets[k], 1, 10 minutes);
             uint256 at = end > back ? end - back : end - 1;
             if (at > block.timestamp) vm.warp(at);
             if (block.timestamp >= end) break;
@@ -81,31 +90,32 @@ contract SoftCloseAndEscapeTest is AuctionTest {
             uint256 newEnd = _end();
             assertGe(newEnd, end);
             assertLe(newEnd, auction.hardCloseAt(1));
-            if (end - block.timestamp < 15 minutes) assertEq(newEnd, _min(block.timestamp + 15 minutes, auction.hardCloseAt(1)));
+            if (end - block.timestamp < 2 minutes) assertEq(newEnd, _min(block.timestamp + 2 minutes, auction.hardCloseAt(1)));
             else assertEq(newEnd, end);
         }
     }
 
     /* ------------------------------------------------ exit lock */
 
-    function test_exitLockedInFinalHour() public {
+    function test_exitLockedForWholeClosingWindow() public {
         _deposit(alice, 3 * ONE_T);
-        vm.warp(_end() - 1 hours);
+        _close(auction, 1);
         vm.prank(alice); vm.expectRevert("exit locked"); auction.exit();
         vm.warp(_end() - 1);
         vm.prank(alice); vm.expectRevert("exit locked"); auction.exit();
     }
 
-    function test_exitAllowedJustBeforeLock() public {
+    function test_exitAllowedJustBeforeClose() public {
         _deposit(alice, 3 * ONE_T);
-        vm.warp(_end() - 1 hours - 1);
+        vm.warp(block.timestamp + 69 minutes - 1);
         vm.prank(alice); auction.exit();
         assertEq(auction.getPosition(1, alice), 0);
     }
 
     function test_fakeHighBidCannotBePulledAfterExtension() public {
         _deposit(alice, ONE_T);
-        vm.warp(_end() - 5 minutes);
+        _close(auction, 1);
+        vm.warp(_end() - 1 minutes);
         _deposit(bob, 4 * ONE_T); // last-second "fake" high bid
         vm.prank(bob); vm.expectRevert("exit locked"); auction.exit();
         vm.warp(_end()); auction.finalize(1);
@@ -113,13 +123,24 @@ contract SoftCloseAndEscapeTest is AuctionTest {
         vm.prank(bob); vm.expectRevert("winner locked"); auction.exitAuction(1);
     }
 
-    function testFuzz_exitLockBoundary(uint256 secondsBeforeEnd) public {
+    /// Exits are open until closeRound and locked from then until settlement, wherever it falls.
+    function testFuzz_exitLockBoundary(uint256 closeAfter, uint256 tryAfter) public {
         _deposit(alice, ONE_T);
-        secondsBeforeEnd = bound(secondsBeforeEnd, 1, 2 hours);
-        vm.warp(_end() - secondsBeforeEnd);
-        vm.prank(alice);
-        if (secondsBeforeEnd <= 1 hours) { vm.expectRevert("exit locked"); auction.exit(); }
-        else { auction.exit(); assertEq(auction.getPosition(1, alice), 0); }
+        uint256 t0 = block.timestamp;
+        closeAfter = bound(closeAfter, 0, 2 hours);
+        tryAfter = bound(tryAfter, 0, 2 hours);
+        if (tryAfter < closeAfter) {
+            vm.warp(t0 + tryAfter);
+            vm.prank(alice); auction.exit();
+            assertEq(auction.getPosition(1, alice), 0);
+            return;
+        }
+        vm.warp(t0 + closeAfter);
+        _close(auction, 1);
+        uint256 at = t0 + tryAfter;
+        if (at >= _end()) at = _end() - 1;
+        vm.warp(at);
+        vm.prank(alice); vm.expectRevert("exit locked"); auction.exit();
     }
 
     /* ------------------------------------------------ grace escape */
@@ -181,7 +202,7 @@ contract SoftCloseAndEscapeTest is AuctionTest {
     }
 
     function test_noWinnerNoReclaim() public {
-        vm.warp(_end()); auction.finalize(1);
+        _endRound(auction, 1); auction.finalize(1);
         vm.warp(block.timestamp + 15 days);
         vm.prank(address(0)); vm.expectRevert("only winner"); auction.reclaimWinningBid(1);
     }
@@ -209,8 +230,9 @@ contract SoftCloseAndEscapeTest is AuctionTest {
 
 contract PauseClockAndFeeGuardTest is AuctionTest {
     function test_unpauseGivesBackPausedTime() public {
+        _close(auction, 1);
         uint256 end = auction.getAuction(1).expiresAt; uint256 cap = auction.hardCloseAt(1);
-        vm.warp(block.timestamp + 2 days);
+        vm.warp(block.timestamp + 1 minutes);
         auction.setPaused(true);
         assertEq(auction.pausedAt(), block.timestamp);
         vm.warp(block.timestamp + 3 days);
@@ -228,8 +250,9 @@ contract PauseClockAndFeeGuardTest is AuctionTest {
     /// settle mid-pause and skip the unpause clock credit.
     function test_poc_finalizeBlockedDuringPauseThenEndMoves() public {
         _deposit(alice, ONE_T);
+        _close(auction, 1);
         uint256 end = auction.getAuction(1).expiresAt;
-        vm.warp(end - 2 hours);
+        vm.warp(end - 2 minutes);
         auction.setPaused(true);
         vm.warp(end + 1 days);
         vm.expectRevert("paused"); auction.finalize(1);
@@ -237,8 +260,8 @@ contract PauseClockAndFeeGuardTest is AuctionTest {
         vm.warp(end + 3 days);
         auction.setPaused(false);
         uint256 newEnd = auction.getAuction(1).expiresAt;
-        assertEq(newEnd, end + 3 days + 2 hours); // the paused time is credited
-        assertEq(newEnd - block.timestamp, 2 hours); // exactly the 2 h that were left at pause
+        assertEq(newEnd, end + 3 days + 2 minutes); // the paused time is credited
+        assertEq(newEnd - block.timestamp, 2 minutes); // exactly the 2 min that were left at pause
         vm.expectRevert("not ended"); auction.finalize(1);
         _deposit(bob, 2 * ONE_T); // bidding resumes in the credited time
         vm.warp(newEnd); auction.finalize(1);
@@ -246,42 +269,57 @@ contract PauseClockAndFeeGuardTest is AuctionTest {
     }
 
     /// A pause that never ends cannot freeze escrow: after PAUSE_SETTLEMENT_DELAY settlement
-    /// reopens. The next round starts mid-pause and only gets credit for its own share.
-    function test_longPauseReopensSettlementAndCreditsOnlyOverlap() public {
+    /// reopens. The next round waits for the unpause and the next spawn round.
+    function test_longPauseReopensSettlement_nextRoundWaitsForUnpause() public {
         _deposit(alice, ONE_T);
+        _close(auction, 1);
         auction.setPaused(true);
         uint256 p0 = block.timestamp;
         vm.warp(p0 + 30 days - 1);
         vm.expectRevert("paused"); auction.finalize(1);
         vm.warp(p0 + 30 days);
         auction.finalize(1);
-        uint256 end2 = auction.getAuction(2).expiresAt;
+        vm.prank(keeper); vm.expectRevert("paused"); auction.openRound();
         vm.warp(block.timestamp + 2 days);
         auction.setPaused(false);
-        assertEq(auction.getAuction(2).expiresAt, end2 + 2 days);
+        _open(auction);
+        assertEq(auction.getAuction(2).expiresAt, type(uint256).max);
+        assertEq(auction.getAuction(2).startAt, block.timestamp);
+    }
+
+    /// A long pause of an open round never freezes escrow either: exits stay open.
+    function test_longPauseOfOpenRoundKeepsExitsOpen() public {
+        _deposit(alice, ONE_T);
+        auction.setPaused(true);
+        vm.warp(block.timestamp + 60 days);
+        vm.expectRevert("not ended"); auction.finalize(1);
+        vm.prank(alice); auction.exit();
+        assertEq(auction.totalEscrowed(), 0);
     }
 
     function test_pausedExitUsesFrozenClock() public {
         _deposit(alice, ONE_T); _deposit(bob, ONE_T);
+        _close(auction, 1);
         uint256 end = auction.getAuction(1).expiresAt;
-        vm.warp(end - 30 minutes); // inside the exit lock
+        vm.warp(end - 1 minutes); // inside the exit lock
         auction.setPaused(true);
         vm.warp(end + 5 days);
         vm.prank(alice); vm.expectRevert("exit locked"); auction.exit();
         auction.setPaused(false);
         vm.prank(alice); vm.expectRevert("exit locked"); auction.exit();
-        // and a pause that begins with time to spare keeps exits open even past the old end
+        // and a pause of an open round keeps exits open however long it runs
         LiquidityMiningAuction fresh = new LiquidityMiningAuction(address(pndc), address(fee), _terms(warp), address(this));
-        fresh.setPaused(false);
+        _launch(fresh);
         vm.startPrank(carol); pndc.approve(address(fresh), ONE_T); fresh.deposit(1, ONE_T, block.timestamp + 300); vm.stopPrank();
         fresh.setPaused(true);
-        vm.warp(fresh.getAuction(1).expiresAt + 1 days);
+        vm.warp(block.timestamp + 30 days);
         vm.prank(carol); fresh.exit();
         assertEq(fresh.getPosition(1, carol), 0);
     }
 
     function testFuzz_pauseNeverShortensOrReopensExpired(uint256 before, uint256 len) public {
-        before = bound(before, 0, 10 days); len = bound(len, 1, 10 days);
+        _close(auction, 1);
+        before = bound(before, 0, 10 minutes); len = bound(len, 1, 10 days);
         uint256 end = auction.getAuction(1).expiresAt;
         vm.warp(block.timestamp + before);
         auction.setPaused(true);
@@ -293,9 +331,19 @@ contract PauseClockAndFeeGuardTest is AuctionTest {
         else assertEq(newEnd - block.timestamp, end - (block.timestamp - len)); // remaining time preserved
     }
 
+    function testFuzz_pauseNeverMovesOpenRound(uint256 before, uint256 len) public {
+        before = bound(before, 0, 10 days); len = bound(len, 1, 10 days);
+        vm.warp(block.timestamp + before);
+        auction.setPaused(true);
+        vm.warp(block.timestamp + len);
+        auction.setPaused(false);
+        assertEq(auction.getAuction(1).expiresAt, type(uint256).max);
+        assertEq(auction.hardCloseAt(1), type(uint256).max);
+    }
+
     function test_depositFeeRequiresSentAndBridged() public {
         _deposit(bob, 2 * ONE_T);
-        vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
+        _endRound(auction, 1); auction.finalize(1);
         fee.mint(address(this), 2 ether); fee.approve(address(auction), 2 ether);
         vm.expectRevert("not sent to warp"); auction.depositFee(1, 1 ether);
         MockWarpSink(warp).setAutoBridge(false);
@@ -310,7 +358,7 @@ contract PauseClockAndFeeGuardTest is AuctionTest {
 
     function test_depositFeeAfterBridge() public {
         _deposit(bob, 2 * ONE_T);
-        vm.warp(auction.getAuction(1).expiresAt); auction.finalize(1);
+        _endRound(auction, 1); auction.finalize(1);
         auction.sendToWarp(1); // mock bridges immediately
         fee.mint(address(this), 1 ether); fee.approve(address(auction), 1 ether);
         auction.depositFee(1, 1 ether);
